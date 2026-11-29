@@ -124,6 +124,10 @@ impl App {
 
     fn toggle_current(&mut self) {
         if let Some(i) = self.table.selected() {
+            if let Some(why) = &self.items[i].blocked {
+                self.status = format!("Locked: {why}");
+                return;
+            }
             self.marked[i] = !self.marked[i];
             self.move_by(1);
         }
@@ -131,13 +135,15 @@ impl App {
 
     fn mark_recommended(&mut self) {
         for (m, f) in self.marked.iter_mut().zip(&self.items) {
-            *m = f.recommend.is_some();
+            *m = f.recommend.is_some() && f.blocked.is_none();
         }
     }
 
     fn toggle_all(&mut self) {
-        let all = self.marked.iter().all(|m| *m);
-        self.marked.iter_mut().for_each(|m| *m = !all);
+        let unlocked = || self.items.iter().map(|f| f.blocked.is_none());
+        let all = self.marked.iter().zip(unlocked()).all(|(m, u)| *m || !u);
+        let next: Vec<bool> = unlocked().map(|u| u && !all).collect();
+        self.marked = next;
     }
 
     fn delete_marked(&mut self) {
@@ -181,10 +187,8 @@ impl App {
 
 /// Remove an artifact, refusing anything that no longer looks like one.
 fn delete_artifact(f: &Found) -> io::Result<()> {
-    if !f.deletable || !scan::still_deletable(f) {
-        return Err(io::Error::other(
-            "no longer looks like a build artifact, skipped",
-        ));
+    if !scan::still_deletable(f) {
+        return Err(io::Error::other("no longer safe to delete, skipped"));
     }
     fs::remove_dir_all(&f.path)
 }
@@ -387,11 +391,21 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
         .iter()
         .zip(&app.marked)
         .map(|(it, m)| {
-            let mark = if *m { "[x]" } else { "[ ]" };
-            let note = it.recommend.as_ref().map_or_else(
-                || Line::from(""),
-                |r| Line::from(vec!["(recommend) ".yellow().bold(), r.clone().dark_gray()]),
-            );
+            let locked = it.blocked.is_some();
+            let mark = if locked {
+                " - "
+            } else if *m {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let note = if let Some(why) = &it.blocked {
+                Line::from(vec!["(locked) ".red().bold(), why.clone().dark_gray()])
+            } else if let Some(r) = &it.recommend {
+                Line::from(vec!["(recommend) ".yellow().bold(), r.clone().dark_gray()])
+            } else {
+                Line::from("")
+            };
             let row = Row::new(vec![
                 Cell::from(mark),
                 Cell::from(Line::from(scan::human(it.size)).right_aligned()),
@@ -401,7 +415,9 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
                 Cell::from(app.relative(&it.project).display().to_string()),
                 Cell::from(note),
             ]);
-            if *m {
+            if locked {
+                row.style(Style::new().fg(Color::DarkGray))
+            } else if *m {
                 row.style(Style::new().fg(Color::LightRed))
             } else {
                 row
@@ -417,7 +433,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
             Constraint::Length(12),
             Constraint::Length(9),
             Constraint::Fill(1),
-            Constraint::Length(32),
+            Constraint::Length(56),
         ],
     )
     .header(

@@ -47,7 +47,7 @@ impl Category {
             Category::Node => "node_modules/",
             Category::Next => ".next/, node_modules/",
             Category::Nest => "dist/, node_modules/",
-            Category::Laravel => "vendor/, node_modules/, storage/framework/{views,cache}",
+            Category::Laravel => "vendor/, node_modules/, storage/framework/views",
         }
     }
 
@@ -76,8 +76,9 @@ pub struct Found {
     pub last_used: Option<SystemTime>,
     /// Why this entry is recommended for deletion, if it is.
     pub recommend: Option<String>,
-    /// Project artifacts can be deleted from the TUI, global caches cannot.
-    pub deletable: bool,
+    /// Why this entry must not be deleted, if it must not. Only entries with
+    /// `None` can be deleted: their next build/install recreates them exactly.
+    pub blocked: Option<String>,
 }
 
 pub type Seen = HashSet<(u64, u64)>;
@@ -144,7 +145,6 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
             ("vendor", "vendor"),
             ("node_modules", "node_modules"),
             ("storage/framework/views", "views cache"),
-            ("storage/framework/cache/data", "data cache"),
         ],
     }
 }
@@ -157,9 +157,9 @@ fn is_artifact_name(name: &str) -> bool {
     )
 }
 
-/// Does `path` still look like an artifact we are allowed to delete?
+/// Does `path` still look like an artifact that is safe to delete?
 pub fn still_deletable(f: &Found) -> bool {
-    match f.category {
+    let shape_ok = match f.category {
         Category::Rust => is_cargo_target(&f.path),
         cat => {
             project_category(&f.project).is_some_and(|c| c == cat)
@@ -167,7 +167,52 @@ pub fn still_deletable(f: &Found) -> bool {
                     .iter()
                     .any(|(rel, _)| f.project.join(rel) == f.path)
                 && f.path.is_dir()
+                && !f.path.is_symlink()
         }
+    };
+    f.blocked.is_none() && shape_ok && safety(f.category, f.kind, &f.project).is_none()
+}
+
+const JS_LOCKS: [&str; 6] = [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+];
+
+/// Look for any of `names` in `dir` and its ancestors, stopping at the
+/// repository root (a dir with `.git`) so a monorepo's root lockfile counts.
+fn find_up(dir: &Path, names: &[&str]) -> bool {
+    for d in dir.ancestors() {
+        if names.iter().any(|n| d.join(n).is_file()) {
+            return true;
+        }
+        if d.join(".git").exists() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Why deleting this artifact would not be a clean, lossless rebuild.
+/// `None` means it is safe: the next build/install recreates it exactly.
+pub fn safety(cat: Category, kind: &str, project: &Path) -> Option<String> {
+    match kind {
+        "target" if !project.join("Cargo.toml").is_file() => {
+            Some("no Cargo.toml, could not be rebuilt".into())
+        }
+        "node_modules" if !find_up(project, &JS_LOCKS) => {
+            Some("no lockfile, reinstall may change versions".into())
+        }
+        "vendor" if !find_up(project, &["composer.lock"]) => {
+            Some("no composer.lock, reinstall may change versions".into())
+        }
+        "dist" if cat == Category::Nest && !project.join("src").is_dir() => {
+            Some("no src/ to rebuild dist from".into())
+        }
+        _ => None,
     }
 }
 
@@ -182,15 +227,7 @@ fn last_activity(dir: &Path) -> Option<SystemTime> {
         .max()
 }
 
-fn recommendation(
-    cat: Category,
-    project: &Path,
-    last_used: Option<SystemTime>,
-    now: SystemTime,
-) -> Option<String> {
-    if cat == Category::Rust && !project.join("Cargo.toml").is_file() {
-        return Some("no Cargo.toml next to it".into());
-    }
+fn recommendation(last_used: Option<SystemTime>, now: SystemTime) -> Option<String> {
     let age = now.duration_since(last_used?).ok()?;
     (age >= STALE_AFTER).then(|| format!("unused for {} days", age.as_secs() / 86400))
 }
@@ -206,7 +243,12 @@ fn push(
     let now = SystemTime::now();
     let size = dir_size(&path, seen);
     let last_used = last_activity(&path);
-    let recommend = recommendation(category, &project, last_used, now);
+    let blocked = safety(category, kind, &project);
+    let recommend = if blocked.is_none() {
+        recommendation(last_used, now)
+    } else {
+        None
+    };
     out.push(Found {
         category,
         kind,
@@ -215,7 +257,7 @@ fn push(
         size,
         last_used,
         recommend,
-        deletable: true,
+        blocked,
     });
 }
 
@@ -297,7 +339,7 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
                 size,
                 last_used: None,
                 recommend: None,
-                deletable: false,
+                blocked: Some("global cache, view only".into()),
             });
         }
     }
@@ -372,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_rust_targets_and_recommends_orphans() {
+    fn finds_rust_targets_and_blocks_orphans() {
         let root = tmp("scan");
         fs::create_dir_all(root.join("a/target/debug")).unwrap();
         fs::write(root.join("a/Cargo.toml"), "").unwrap();
@@ -387,10 +429,14 @@ mod tests {
             [("a/target".into(), "Rust"), ("b/target".into(), "Rust")]
         );
         let a = found.iter().find(|f| f.path.ends_with("a/target")).unwrap();
-        assert!(a.recommend.is_none());
+        assert!(a.blocked.is_none());
+        assert!(still_deletable(a));
         assert!(a.size >= 8192);
+        // No Cargo.toml: its binaries could not be rebuilt, so it is locked.
         let b = found.iter().find(|f| f.path.ends_with("b/target")).unwrap();
-        assert!(b.recommend.is_some());
+        assert!(b.blocked.is_some());
+        assert!(b.recommend.is_none());
+        assert!(!still_deletable(b));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -399,21 +445,28 @@ mod tests {
         let root = tmp("eco");
         let mk = |p: &str| fs::create_dir_all(root.join(p)).unwrap();
         let wr = |p: &str, s: &str| fs::write(root.join(p), s).unwrap();
+        mk(".git");
         mk("plain/node_modules/left-pad");
         wr("plain/package.json", "{}");
+        wr("plain/package-lock.json", "{}");
         mk("web/node_modules");
         mk("web/.next/cache");
         wr("web/package.json", r#"{"dependencies":{"next":"15"}}"#);
+        wr("web/pnpm-lock.yaml", "");
         mk("api/node_modules");
         mk("api/dist");
+        mk("api/src");
         wr("api/package.json", "{}");
         wr("api/nest-cli.json", "{}");
+        wr("api/yarn.lock", "");
         mk("shop/vendor/laravel");
         mk("shop/node_modules");
         mk("shop/storage/framework/views");
         wr("shop/artisan", "");
         wr("shop/composer.json", "{}");
+        wr("shop/composer.lock", "{}");
         wr("shop/package.json", "{}");
+        wr("shop/package-lock.json", "{}");
         // A dist dir in a plain Node project is not ours to delete.
         mk("plain/dist");
 
@@ -441,14 +494,52 @@ mod tests {
     }
 
     #[test]
+    fn blocks_what_cannot_be_restored_exactly() {
+        let root = tmp("safety");
+        let mk = |p: &str| fs::create_dir_all(root.join(p)).unwrap();
+        let wr = |p: &str, s: &str| fs::write(root.join(p), s).unwrap();
+        mk(".git");
+        // No lockfile anywhere up to the repo root.
+        mk("nolock/node_modules");
+        wr("nolock/package.json", "{}");
+        // Monorepo: lockfile only at the workspace root.
+        mk("mono/apps/web/node_modules");
+        wr("mono/pnpm-lock.yaml", "");
+        wr("mono/package.json", "{}");
+        wr("mono/apps/web/package.json", "{}");
+        // Laravel without composer.lock.
+        mk("shop/vendor");
+        wr("shop/artisan", "");
+        wr("shop/composer.json", "{}");
+        // Nest dist without src/.
+        mk("api/dist");
+        wr("api/package.json", "{}");
+        wr("api/nest-cli.json", "{}");
+
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let blocked = |suffix: &str| {
+            found
+                .iter()
+                .find(|f| f.path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("{suffix} not found"))
+                .blocked
+                .clone()
+        };
+        assert!(blocked("nolock/node_modules").unwrap().contains("lockfile"));
+        assert!(blocked("apps/web/node_modules").is_none());
+        assert!(blocked("shop/vendor").unwrap().contains("composer.lock"));
+        assert!(blocked("api/dist").unwrap().contains("src/"));
+        // The repo root bounds the search: a lockfile above it does not count.
+        assert!(!find_up(&root.join("nolock"), &["pnpm-lock.yaml"]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn stale_threshold() {
         let now = SystemTime::now();
-        let root = tmp("stale");
-        fs::write(root.join("Cargo.toml"), "").unwrap();
         let day = Duration::from_secs(86400);
-        assert!(recommendation(Category::Rust, &root, Some(now - day), now).is_none());
-        let r = recommendation(Category::Node, &root, Some(now - STALE_AFTER - day), now);
+        assert!(recommendation(Some(now - day), now).is_none());
+        let r = recommendation(Some(now - STALE_AFTER - day), now);
         assert_eq!(r.as_deref(), Some("unused for 31 days"));
-        fs::remove_dir_all(root).unwrap();
     }
 }

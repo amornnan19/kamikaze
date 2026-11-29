@@ -31,6 +31,8 @@ USAGE:
 
 Opens a TUI: pick a category (All, Rust, Node.js, Next.js, NestJS, Laravel),
 then mark dirs to delete. Dirs unused for 30+ days are marked (recommend).
+Only dirs that the next build/install recreates exactly can be deleted.
+Anything else (no lockfile, no Cargo.toml, no src/) is shown as (locked).
 
 OPTIONS:
     -c, --category <LIST>  skip the picker: all, rust, node, next, nest, laravel
@@ -145,10 +147,11 @@ fn list(o: &Opts, roots: &[PathBuf]) {
         "SIZE", "TYPE", "DIR", "LAST USE"
     );
     for f in &shown {
-        let rec = f
-            .recommend
-            .as_ref()
-            .map_or(String::new(), |r| format!("  (recommend: {r})"));
+        let rec = match (&f.blocked, &f.recommend) {
+            (Some(b), _) if f.last_used.is_some() => format!("  (locked: {b})"),
+            (_, Some(r)) => format!("  (recommend: {r})"),
+            _ => String::new(),
+        };
         println!(
             "{:>10}  {:<8}  {:<12}  {:<9}  {}{rec}",
             scan::human(f.size),

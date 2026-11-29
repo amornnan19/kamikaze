@@ -99,7 +99,8 @@ impl App {
         let sel = if self.items.is_empty() {
             None
         } else {
-            Some(self.table.selected().unwrap_or(0).min(self.items.len() - 1))
+            // Row 0 is the "Select all" row, items start at row 1.
+            Some(self.table.selected().unwrap_or(0).min(self.items.len()))
         };
         self.table.select(sel);
     }
@@ -116,14 +117,18 @@ impl App {
         if self.items.is_empty() {
             return;
         }
-        let len = self.items.len().cast_signed();
+        let len = self.items.len().cast_signed() + 1;
         let cur = self.table.selected().unwrap_or(0).cast_signed();
         self.table
             .select(Some((cur + d).clamp(0, len - 1).cast_unsigned()));
     }
 
     fn toggle_current(&mut self) {
-        if let Some(i) = self.table.selected() {
+        if let Some(row) = self.table.selected() {
+            let Some(i) = row.checked_sub(1) else {
+                self.toggle_all();
+                return;
+            };
             if let Some(why) = &self.items[i].blocked {
                 self.status = format!("Locked: {why}");
                 return;
@@ -386,11 +391,26 @@ fn draw_picker(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
 }
 
 fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
-    let rows: Vec<Row> = app
-        .items
-        .iter()
-        .zip(&app.marked)
-        .map(|(it, m)| {
+    let deletable = app.items.iter().filter(|f| f.blocked.is_none());
+    let (all_n, all_size) = deletable.fold((0, 0), |(n, s), f| (n + 1, s + f.size));
+    let all_marked = all_n > 0
+        && app
+            .items
+            .iter()
+            .zip(&app.marked)
+            .all(|(f, m)| *m || f.blocked.is_some());
+    let select_all = Row::new(vec![
+        Cell::from(if all_marked { "[x]" } else { "[ ]" }),
+        Cell::from(Line::from(scan::human(all_size)).right_aligned()),
+        Cell::from(""),
+        Cell::from("Select all"),
+        Cell::from(""),
+        Cell::from(format!("{all_n} deletable dirs")),
+        Cell::from(""),
+    ])
+    .style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = std::iter::once(select_all)
+        .chain(app.items.iter().zip(&app.marked).map(|(it, m)| {
             let locked = it.blocked.is_some();
             let mark = if locked {
                 " - "
@@ -422,7 +442,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
             } else {
                 row
             }
-        })
+        }))
         .collect();
     let table = Table::new(
         rows,

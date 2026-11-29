@@ -46,12 +46,22 @@ fn parse_size(s: &str) -> Option<u64> {
         'T' => (&s[..s.len() - 1], 1 << 40),
         _ => (s, 1),
     };
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     num.parse::<f64>().ok().map(|n| (n * mult as f64) as u64)
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { paths: vec![], list: false, global: false, min: 0, top: None };
+    let mut o = Opts {
+        paths: vec![],
+        list: false,
+        global: false,
+        min: 0,
+        top: None,
+    };
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -90,10 +100,17 @@ fn list(o: &Opts, roots: &[PathBuf]) {
         return;
     }
     let total: u64 = found.iter().map(|f| f.size).sum();
-    let shown: Vec<_> = found.iter().filter(|f| f.size >= o.min).take(o.top.unwrap_or(usize::MAX)).collect();
+    let shown: Vec<_> = found
+        .iter()
+        .filter(|f| f.size >= o.min)
+        .take(o.top.unwrap_or(usize::MAX))
+        .collect();
     println!("{:>10}  {:<9}  {:<10}  PATH", "SIZE", "KIND", "LAST BUILD");
     for f in &shown {
-        let rec = f.recommend.as_ref().map_or(String::new(), |r| format!("  (recommend: {r})"));
+        let rec = f
+            .recommend
+            .as_ref()
+            .map_or(String::new(), |r| format!("  (recommend: {r})"));
         println!(
             "{:>10}  {:<9}  {:<10}  {}{rec}",
             scan::human(f.size),
@@ -103,7 +120,12 @@ fn list(o: &Opts, roots: &[PathBuf]) {
         );
     }
     println!("{}", "-".repeat(60));
-    println!("{:>10}  total in {} entries ({} shown)", scan::human(total), found.len(), shown.len());
+    println!(
+        "{:>10}  total in {} entries ({} shown)",
+        scan::human(total),
+        found.len(),
+        shown.len()
+    );
 }
 
 fn main() -> ExitCode {

@@ -53,8 +53,10 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let roots = self.roots.clone();
         thread::spawn(move || {
-            let found: Vec<Found> =
-                scan::scan_all(&roots, false).into_iter().filter(|f| f.kind == Kind::Target).collect();
+            let found: Vec<Found> = scan::scan_all(&roots, false)
+                .into_iter()
+                .filter(|f| f.kind == Kind::Target)
+                .collect();
             let _ = tx.send(found);
         });
         self.mode = Mode::Scanning(rx);
@@ -63,7 +65,11 @@ impl App {
     fn set_items(&mut self, items: Vec<Found>) {
         self.marked = vec![false; items.len()];
         self.items = items;
-        let sel = if self.items.is_empty() { None } else { Some(self.table.selected().unwrap_or(0).min(self.items.len() - 1)) };
+        let sel = if self.items.is_empty() {
+            None
+        } else {
+            Some(self.table.selected().unwrap_or(0).min(self.items.len() - 1))
+        };
         self.table.select(sel);
     }
 
@@ -81,7 +87,8 @@ impl App {
         }
         let len = self.items.len().cast_signed();
         let cur = self.table.selected().unwrap_or(0).cast_signed();
-        self.table.select(Some((cur + d).clamp(0, len - 1).cast_unsigned()));
+        self.table
+            .select(Some((cur + d).clamp(0, len - 1).cast_unsigned()));
     }
 
     fn toggle_current(&mut self) {
@@ -123,12 +130,20 @@ impl App {
         self.status = if errors.is_empty() {
             format!("Freed {}", scan::human(freed))
         } else {
-            format!("Freed {}, {} failed: {}", scan::human(freed), errors.len(), errors.join("; "))
+            format!(
+                "Freed {}, {} failed: {}",
+                scan::human(freed),
+                errors.len(),
+                errors.join("; ")
+            )
         };
     }
 
     fn relative<'a>(&self, p: &'a Path) -> &'a Path {
-        self.roots.iter().find_map(|r| p.strip_prefix(r).ok()).unwrap_or(p)
+        self.roots
+            .iter()
+            .find_map(|r| p.strip_prefix(r).ok())
+            .unwrap_or(p)
     }
 }
 
@@ -161,7 +176,9 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
         if !event::poll(Duration::from_millis(120))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else { continue };
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
         if key.kind != KeyEventKind::Press {
             continue;
         }
@@ -210,28 +227,53 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
-    let [header, body, footer] =
-        Layout::vertical([Constraint::Length(3), Constraint::Min(3), Constraint::Length(2)]).areas(f.area());
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(2),
+    ])
+    .areas(f.area());
 
     let total: u64 = app.items.iter().map(|x| x.size).sum();
-    let rec: u64 = app.items.iter().filter(|x| x.recommend.is_some()).map(|x| x.size).sum();
+    let rec: u64 = app
+        .items
+        .iter()
+        .filter(|x| x.recommend.is_some())
+        .map(|x| x.size)
+        .sum();
     let (n, sel) = app.marked_size();
-    let roots = app.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ");
+    let roots = app
+        .roots
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     let head = vec![
-        Line::from(vec![" rust-cleaner ".bold().black().on_light_red(), format!("  {roots}").into()]),
+        Line::from(vec![
+            " rust-cleaner ".bold().black().on_light_red(),
+            format!("  {roots}").into(),
+        ]),
         Line::from(vec![
             format!(" {} targets, {} total", app.items.len(), scan::human(total)).into(),
             format!("   recommended: {}", scan::human(rec)).yellow(),
-            format!("   marked: {n} ({})", scan::human(sel)).light_red().bold(),
+            format!("   marked: {n} ({})", scan::human(sel))
+                .light_red()
+                .bold(),
         ]),
     ];
     f.render_widget(Paragraph::new(head), header);
 
     if let Mode::Scanning(_) = app.mode {
-        let msg = format!(" {} scanning {roots} ...", SPINNER[app.tick % SPINNER.len()]);
+        let msg = format!(
+            " {} scanning {roots} ...",
+            SPINNER[app.tick % SPINNER.len()]
+        );
         f.render_widget(Paragraph::new(msg).block(Block::bordered()), body);
     } else if app.items.is_empty() {
-        f.render_widget(Paragraph::new(" No Rust target dirs found.").block(Block::bordered()), body);
+        f.render_widget(
+            Paragraph::new(" No Rust target dirs found.").block(Block::bordered()),
+            body,
+        );
     } else {
         let rows: Vec<Row> = app
             .items
@@ -250,7 +292,11 @@ fn draw(f: &mut Frame, app: &mut App) {
                     Cell::from(app.relative(it.project()).display().to_string()),
                     Cell::from(note),
                 ]);
-                if *m { row.style(Style::new().fg(Color::LightRed)) } else { row }
+                if *m {
+                    row.style(Style::new().fg(Color::LightRed))
+                } else {
+                    row
+                }
             })
             .collect();
         let table = Table::new(
@@ -272,19 +318,35 @@ fn draw(f: &mut Frame, app: &mut App) {
         f.render_stateful_widget(table, body, &mut app.table);
     }
 
-    let keys = " ↑↓/jk move  space mark  r mark recommended  a all/none  d delete  s rescan  q quit";
-    let foot = vec![Line::from(keys.dark_gray()), Line::from(Span::from(format!(" {}", app.status)).green())];
+    let keys =
+        " ↑↓/jk move  space mark  r mark recommended  a all/none  d delete  s rescan  q quit";
+    let foot = vec![
+        Line::from(keys.dark_gray()),
+        Line::from(Span::from(format!(" {}", app.status)).green()),
+    ];
     f.render_widget(Paragraph::new(foot), footer);
 
     if let Mode::Confirm = app.mode {
         let (n, size) = app.marked_size();
-        let area = f.area().centered(Constraint::Length(58), Constraint::Length(5));
+        let area = f
+            .area()
+            .centered(Constraint::Length(58), Constraint::Length(5));
         f.render_widget(Clear, area);
         let text = vec![
-            Line::from(format!("Delete {n} target dir(s), freeing {}?", scan::human(size))).bold(),
+            Line::from(format!(
+                "Delete {n} target dir(s), freeing {}?",
+                scan::human(size)
+            ))
+            .bold(),
             Line::from("They are build caches: `cargo build` recreates them."),
-            Line::from(vec!["y".light_red().bold(), " delete    any other key cancels".into()]),
+            Line::from(vec![
+                "y".light_red().bold(),
+                " delete    any other key cancels".into(),
+            ]),
         ];
-        f.render_widget(Paragraph::new(text).block(Block::bordered().title(" Confirm ").red()), area);
+        f.render_widget(
+            Paragraph::new(text).block(Block::bordered().title(" Confirm ").red()),
+            area,
+        );
     }
 }

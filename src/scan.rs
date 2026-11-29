@@ -63,7 +63,9 @@ pub fn dir_size(root: &Path, seen: &mut Seen) -> u64 {
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
-            let Ok(md) = e.path().symlink_metadata() else { continue };
+            let Ok(md) = e.path().symlink_metadata() else {
+                continue;
+            };
             if md.is_dir() {
                 stack.push(e.path());
             } else if seen.insert((md.dev(), md.ino())) {
@@ -124,7 +126,13 @@ pub fn scan(root: &Path, out: &mut Vec<Found>, seen: &mut Seen) {
                 let size = dir_size(&p, seen);
                 let last_used = last_build(&p);
                 let recommend = recommendation(&p, last_used, now);
-                out.push(Found { kind: Kind::Target, path: p, size, last_used, recommend });
+                out.push(Found {
+                    kind: Kind::Target,
+                    path: p,
+                    size,
+                    last_used,
+                    recommend,
+                });
                 continue; // never descend into a target dir
             }
             let name = e.file_name();
@@ -158,7 +166,13 @@ pub fn global_caches(out: &mut Vec<Found>, seen: &mut Seen) {
     for (kind, p) in candidates {
         if p.is_dir() {
             let size = dir_size(&p, seen);
-            out.push(Found { kind, path: p, size, last_used: None, recommend: None });
+            out.push(Found {
+                kind,
+                path: p,
+                size,
+                last_used: None,
+                recommend: None,
+            });
         }
     }
 }
@@ -186,7 +200,11 @@ pub fn human(b: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
 }
 
 pub fn age(t: Option<SystemTime>) -> String {
@@ -226,9 +244,15 @@ mod tests {
         fs::create_dir_all(root.join("c/target/debug")).unwrap();
 
         let found = scan_all(&[root.clone()], false);
-        let mut paths: Vec<_> = found.iter().map(|f| f.path.strip_prefix(&root).unwrap().to_owned()).collect();
+        let mut paths: Vec<_> = found
+            .iter()
+            .map(|f| f.path.strip_prefix(&root).unwrap().to_owned())
+            .collect();
         paths.sort();
-        assert_eq!(paths, [PathBuf::from("a/target"), PathBuf::from("b/target")]);
+        assert_eq!(
+            paths,
+            [PathBuf::from("a/target"), PathBuf::from("b/target")]
+        );
         let a = found.iter().find(|f| f.path.ends_with("a/target")).unwrap();
         assert!(a.recommend.is_none());
         assert!(a.size >= 8192);
@@ -244,7 +268,11 @@ mod tests {
         fs::write(root.join("Cargo.toml"), "").unwrap();
         let t = root.join("target");
         assert!(recommendation(&t, Some(now - Duration::from_secs(86400)), now).is_none());
-        let r = recommendation(&t, Some(now - STALE_AFTER - Duration::from_secs(86400)), now);
+        let r = recommendation(
+            &t,
+            Some(now - STALE_AFTER - Duration::from_secs(86400)),
+            now,
+        );
         assert_eq!(r.as_deref(), Some("not built for 31 days"));
         fs::remove_dir_all(root).unwrap();
     }

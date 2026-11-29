@@ -1,11 +1,15 @@
-//! rust-cleaner: find bloated Rust build outputs and caches, and clean them up.
+//! rust-cleaner: find bloated build outputs and dependency dirs of Rust,
+//! Node.js, Next.js, NestJS and Laravel projects, and clean them up.
 
 mod scan;
 mod tui;
 
+use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+use scan::Category;
 
 const DEFAULT_ROOT: &str = "Documents/project";
 
@@ -15,25 +19,45 @@ struct Opts {
     global: bool,
     min: u64,
     top: Option<usize>,
+    categories: Option<Vec<Category>>,
 }
 
 fn usage() -> String {
     format!(
-        "rust-cleaner - find and delete bloated Rust build outputs
+        "rust-cleaner - find and delete bloated build outputs and dependency dirs
 
 USAGE:
     rust-cleaner [OPTIONS] [PATH...]      (default PATH: ~/{DEFAULT_ROOT})
 
-Opens an interactive picker of Cargo target dirs, biggest first. Dirs not
-built for 30+ days, or with no Cargo.toml next to them, are marked (recommend).
+Opens a TUI: pick a category (All, Rust, Node.js, Next.js, NestJS, Laravel),
+then mark dirs to delete. Dirs unused for 30+ days are marked (recommend).
 
 OPTIONS:
-    -l, --list         print a report instead of opening the TUI
-    -g, --global       (list) also report ~/.cargo, ~/.rustup and sccache caches
-    -m, --min <SIZE>   (list) hide entries smaller than SIZE, e.g. 500K, 100M, 2G
-    -n, --top <N>      (list) show only the N biggest entries
-    -h, --help         show this help"
+    -c, --category <LIST>  skip the picker: all, rust, node, next, nest, laravel
+                           (comma separated)
+    -l, --list             print a report instead of opening the TUI
+    -g, --global           (list) also report global caches (~/.cargo, ~/.npm, ...)
+    -m, --min <SIZE>       (list) hide entries smaller than SIZE, e.g. 100M, 2G
+    -n, --top <N>          (list) show only the N biggest entries
+    -h, --help             show this help"
     )
+}
+
+fn parse_categories(s: &str) -> Result<Vec<Category>, String> {
+    let mut out = vec![];
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if part.eq_ignore_ascii_case("all") {
+            return Ok(Category::ALL.to_vec());
+        }
+        let c = Category::parse(part).ok_or(format!("unknown category: {part}"))?;
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        return Err("--category needs a value".into());
+    }
+    Ok(out)
 }
 
 fn parse_size(s: &str) -> Option<u64> {
@@ -61,6 +85,7 @@ fn parse_args() -> Result<Opts, String> {
         global: false,
         min: 0,
         top: None,
+        categories: None,
     };
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
@@ -70,6 +95,10 @@ fn parse_args() -> Result<Opts, String> {
                 std::process::exit(0);
             }
             "-l" | "--list" => o.list = true,
+            "-c" | "--category" => {
+                let v = args.next().ok_or("--category needs a value")?;
+                o.categories = Some(parse_categories(&v)?);
+            }
             "-g" | "--global" => o.global = true,
             "-m" | "--min" => {
                 let v = args.next().ok_or("--min needs a value")?;
@@ -94,9 +123,15 @@ fn list(o: &Opts, roots: &[PathBuf]) {
     for r in roots {
         eprintln!("scanning {} ...", r.display());
     }
-    let found = scan::scan_all(roots, o.global);
+    let want: HashSet<Category> = o
+        .categories
+        .clone()
+        .unwrap_or_else(|| Category::ALL.to_vec())
+        .into_iter()
+        .collect();
+    let found = scan::scan_all(roots, &want, o.global);
     if found.is_empty() {
-        println!("No Rust build outputs or caches found.");
+        println!("No build outputs or caches found.");
         return;
     }
     let total: u64 = found.iter().map(|f| f.size).sum();
@@ -105,16 +140,20 @@ fn list(o: &Opts, roots: &[PathBuf]) {
         .filter(|f| f.size >= o.min)
         .take(o.top.unwrap_or(usize::MAX))
         .collect();
-    println!("{:>10}  {:<9}  {:<10}  PATH", "SIZE", "KIND", "LAST BUILD");
+    println!(
+        "{:>10}  {:<8}  {:<12}  {:<9}  PATH",
+        "SIZE", "TYPE", "DIR", "LAST USE"
+    );
     for f in &shown {
         let rec = f
             .recommend
             .as_ref()
             .map_or(String::new(), |r| format!("  (recommend: {r})"));
         println!(
-            "{:>10}  {:<9}  {:<10}  {}{rec}",
+            "{:>10}  {:<8}  {:<12}  {:<9}  {}{rec}",
             scan::human(f.size),
-            f.kind.label(),
+            f.category.label(),
+            f.kind,
             scan::age(f.last_used),
             f.path.display()
         );
@@ -155,7 +194,7 @@ fn main() -> ExitCode {
         list(&o, &roots);
         return ExitCode::SUCCESS;
     }
-    if let Err(e) = tui::run(roots) {
+    if let Err(e) = tui::run(roots, o.categories) {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
@@ -173,5 +212,15 @@ mod tests {
         assert_eq!(parse_size("100MB"), Some(100 << 20));
         assert_eq!(parse_size("42"), Some(42));
         assert_eq!(parse_size("x"), None);
+    }
+
+    #[test]
+    fn categories() {
+        assert_eq!(parse_categories("all").unwrap().len(), 5);
+        assert_eq!(
+            parse_categories("next, laravel,next").unwrap(),
+            [Category::Next, Category::Laravel]
+        );
+        assert!(parse_categories("go").is_err());
     }
 }

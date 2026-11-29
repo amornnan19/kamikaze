@@ -1,5 +1,6 @@
-//! Interactive TUI: browse Cargo target dirs, pick some, delete them.
+//! Interactive TUI: pick a category, browse build/dependency dirs, delete some.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,14 +12,17 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{
+    Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::scan::{self, Found, Kind};
+use crate::scan::{self, Category, Found};
 
 const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
 
 enum Mode {
+    Pick,
     Scanning(Receiver<Vec<Found>>),
     Browse,
     Confirm,
@@ -26,6 +30,10 @@ enum Mode {
 
 struct App {
     roots: Vec<PathBuf>,
+    /// Picker index: 0 = All, then `Category::ALL[i - 1]`.
+    picker: ListState,
+    /// Categories of the current scan.
+    want: Vec<Category>,
     items: Vec<Found>,
     marked: Vec<bool>,
     table: TableState,
@@ -35,30 +43,53 @@ struct App {
 }
 
 impl App {
-    fn new(roots: Vec<PathBuf>) -> Self {
+    fn new(roots: Vec<PathBuf>, preset: Option<Vec<Category>>) -> Self {
         let mut app = Self {
             roots,
+            picker: ListState::default().with_selected(Some(0)),
+            want: vec![],
             items: vec![],
             marked: vec![],
             table: TableState::default(),
-            mode: Mode::Browse,
+            mode: Mode::Pick,
             status: String::new(),
             tick: 0,
         };
-        app.rescan();
+        if let Some(cats) = preset {
+            app.start_scan(cats);
+        }
         app
     }
 
-    fn rescan(&mut self) {
+    fn picked(&self) -> Vec<Category> {
+        match self.picker.selected().unwrap_or(0) {
+            0 => Category::ALL.to_vec(),
+            i => vec![Category::ALL[i - 1]],
+        }
+    }
+
+    fn want_label(&self) -> String {
+        if self.want.len() == Category::ALL.len() {
+            "All".into()
+        } else {
+            self.want
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
+    fn start_scan(&mut self, cats: Vec<Category>) {
+        self.want = cats;
+        self.status.clear();
         let (tx, rx) = mpsc::channel();
         let roots = self.roots.clone();
+        let want: HashSet<Category> = self.want.iter().copied().collect();
         thread::spawn(move || {
-            let found: Vec<Found> = scan::scan_all(&roots, false)
-                .into_iter()
-                .filter(|f| f.kind == Kind::Target)
-                .collect();
-            let _ = tx.send(found);
+            let _ = tx.send(scan::scan_all(&roots, &want, false));
         });
+        self.table.select(None);
         self.mode = Mode::Scanning(rx);
     }
 
@@ -112,21 +143,21 @@ impl App {
     fn delete_marked(&mut self) {
         let mut freed = 0;
         let mut errors = vec![];
-        let mut keep_items = vec![];
+        let mut keep = vec![];
         for (f, m) in self.items.drain(..).zip(self.marked.drain(..)) {
             if !m {
-                keep_items.push(f);
+                keep.push(f);
                 continue;
             }
-            match delete_target(&f.path) {
+            match delete_artifact(&f) {
                 Ok(()) => freed += f.size,
                 Err(e) => {
                     errors.push(format!("{}: {e}", f.path.display()));
-                    keep_items.push(f);
+                    keep.push(f);
                 }
             }
         }
-        self.set_items(keep_items);
+        self.set_items(keep);
         self.status = if errors.is_empty() {
             format!("Freed {}", scan::human(freed))
         } else {
@@ -143,21 +174,24 @@ impl App {
         self.roots
             .iter()
             .find_map(|r| p.strip_prefix(r).ok())
+            .filter(|r| !r.as_os_str().is_empty())
             .unwrap_or(p)
     }
 }
 
-/// Remove a target dir, refusing anything that no longer looks like one.
-fn delete_target(path: &Path) -> io::Result<()> {
-    if !scan::is_cargo_target(path) {
-        return Err(io::Error::other("not a Cargo target dir any more, skipped"));
+/// Remove an artifact, refusing anything that no longer looks like one.
+fn delete_artifact(f: &Found) -> io::Result<()> {
+    if !f.deletable || !scan::still_deletable(f) {
+        return Err(io::Error::other(
+            "no longer looks like a build artifact, skipped",
+        ));
     }
-    fs::remove_dir_all(path)
+    fs::remove_dir_all(&f.path)
 }
 
-pub fn run(roots: Vec<PathBuf>) -> io::Result<()> {
+pub fn run(roots: Vec<PathBuf>, preset: Option<Vec<Category>>) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, App::new(roots));
+    let result = event_loop(&mut terminal, App::new(roots, preset));
     ratatui::restore();
     result
 }
@@ -183,13 +217,25 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             continue;
         }
         match app.mode {
+            Mode::Pick => match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Down | KeyCode::Char('j') => app.picker.select_next(),
+                KeyCode::Up | KeyCode::Char('k') => app.picker.select_previous(),
+                KeyCode::Char(c @ '1'..='6') => {
+                    app.picker.select(Some(c as usize - '1' as usize));
+                    app.start_scan(app.picked());
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => app.start_scan(app.picked()),
+                _ => {}
+            },
             Mode::Scanning(_) => {
                 if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
                     return Ok(());
                 }
             }
             Mode::Browse => match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Esc | KeyCode::Char('c') => app.mode = Mode::Pick,
                 KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
                 KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
                 KeyCode::PageDown => app.move_by(10),
@@ -197,10 +243,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 KeyCode::Char(' ') => app.toggle_current(),
                 KeyCode::Char('r') => app.mark_recommended(),
                 KeyCode::Char('a') => app.toggle_all(),
-                KeyCode::Char('s') => {
-                    app.status.clear();
-                    app.rescan();
-                }
+                KeyCode::Char('s') => app.start_scan(app.want.clone()),
                 KeyCode::Char('d') | KeyCode::Delete | KeyCode::Enter => {
                     if app.marked_size().0 > 0 {
                         app.mode = Mode::Confirm;
@@ -210,18 +253,16 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 }
                 _ => {}
             },
-            Mode::Confirm => match key.code {
-                KeyCode::Char('y' | 'Y') => {
+            Mode::Confirm => {
+                if let KeyCode::Char('y' | 'Y') = key.code {
                     app.status = "Deleting...".into();
                     terminal.draw(|f| draw(f, &mut app))?;
                     app.delete_marked();
-                    app.mode = Mode::Browse;
-                }
-                _ => {
+                } else {
                     app.status = "Cancelled".into();
-                    app.mode = Mode::Browse;
                 }
-            },
+                app.mode = Mode::Browse;
+            }
         }
     }
 }
@@ -234,6 +275,26 @@ fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(f.area());
 
+    let roots = app
+        .roots
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut head = vec![Line::from(vec![
+        " rust-cleaner ".bold().black().on_light_red(),
+        format!("  {roots}").into(),
+    ])];
+
+    if let Mode::Pick = app.mode {
+        head.push(Line::from(" What do you want to scan?"));
+        f.render_widget(Paragraph::new(head), header);
+        draw_picker(f, app, body);
+        let keys = " ↑↓/jk move  enter scan  1-6 quick pick  q quit";
+        f.render_widget(Paragraph::new(Line::from(keys.dark_gray())), footer);
+        return;
+    }
+
     let total: u64 = app.items.iter().map(|x| x.size).sum();
     let rec: u64 = app
         .items
@@ -242,84 +303,36 @@ fn draw(f: &mut Frame, app: &mut App) {
         .map(|x| x.size)
         .sum();
     let (n, sel) = app.marked_size();
-    let roots = app
-        .roots
-        .iter()
-        .map(|r| r.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let head = vec![
-        Line::from(vec![
-            " rust-cleaner ".bold().black().on_light_red(),
-            format!("  {roots}").into(),
-        ]),
-        Line::from(vec![
-            format!(" {} targets, {} total", app.items.len(), scan::human(total)).into(),
-            format!("   recommended: {}", scan::human(rec)).yellow(),
-            format!("   marked: {n} ({})", scan::human(sel))
-                .light_red()
-                .bold(),
-        ]),
-    ];
+    head.push(Line::from(vec![
+        format!(" [{}] ", app.want_label()).cyan().bold(),
+        format!("{} dirs, {} total", app.items.len(), scan::human(total)).into(),
+        format!("   recommended: {}", scan::human(rec)).yellow(),
+        format!("   marked: {n} ({})", scan::human(sel))
+            .light_red()
+            .bold(),
+    ]));
     f.render_widget(Paragraph::new(head), header);
 
     if let Mode::Scanning(_) = app.mode {
         let msg = format!(
-            " {} scanning {roots} ...",
-            SPINNER[app.tick % SPINNER.len()]
+            " {} scanning {} for {} ...",
+            SPINNER[app.tick % SPINNER.len()],
+            roots,
+            app.want_label()
         );
         f.render_widget(Paragraph::new(msg).block(Block::bordered()), body);
     } else if app.items.is_empty() {
         f.render_widget(
-            Paragraph::new(" No Rust target dirs found.").block(Block::bordered()),
+            Paragraph::new(" Nothing found. Press c to pick another category.")
+                .block(Block::bordered()),
             body,
         );
     } else {
-        let rows: Vec<Row> = app
-            .items
-            .iter()
-            .zip(&app.marked)
-            .map(|(it, m)| {
-                let mark = if *m { "[x]" } else { "[ ]" };
-                let note = it.recommend.as_ref().map_or_else(
-                    || Line::from(""),
-                    |r| Line::from(vec!["(recommend) ".yellow().bold(), r.clone().dark_gray()]),
-                );
-                let row = Row::new(vec![
-                    Cell::from(mark),
-                    Cell::from(Line::from(scan::human(it.size)).right_aligned()),
-                    Cell::from(scan::age(it.last_used)),
-                    Cell::from(app.relative(it.project()).display().to_string()),
-                    Cell::from(note),
-                ]);
-                if *m {
-                    row.style(Style::new().fg(Color::LightRed))
-                } else {
-                    row
-                }
-            })
-            .collect();
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(3),
-                Constraint::Length(9),
-                Constraint::Length(10),
-                Constraint::Fill(1),
-                Constraint::Length(40),
-            ],
-        )
-        .header(
-            Row::new(["", "     SIZE", "LAST BUILD", "PROJECT", "NOTE"])
-                .style(Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
-        )
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .block(Block::bordered());
-        f.render_stateful_widget(table, body, &mut app.table);
+        draw_table(f, app, body);
     }
 
     let keys =
-        " ↑↓/jk move  space mark  r mark recommended  a all/none  d delete  s rescan  q quit";
+        " ↑↓ move  space mark  r recommended  a all/none  d delete  s rescan  c category  q quit";
     let foot = vec![
         Line::from(keys.dark_gray()),
         Line::from(Span::from(format!(" {}", app.status)).green()),
@@ -330,15 +343,11 @@ fn draw(f: &mut Frame, app: &mut App) {
         let (n, size) = app.marked_size();
         let area = f
             .area()
-            .centered(Constraint::Length(58), Constraint::Length(5));
+            .centered(Constraint::Length(60), Constraint::Length(5));
         f.render_widget(Clear, area);
         let text = vec![
-            Line::from(format!(
-                "Delete {n} target dir(s), freeing {}?",
-                scan::human(size)
-            ))
-            .bold(),
-            Line::from("They are build caches: `cargo build` recreates them."),
+            Line::from(format!("Delete {n} dir(s), freeing {}?", scan::human(size))).bold(),
+            Line::from("cargo build / npm install / composer install recreate them."),
             Line::from(vec![
                 "y".light_red().bold(),
                 " delete    any other key cancels".into(),
@@ -349,4 +358,81 @@ fn draw(f: &mut Frame, app: &mut App) {
             area,
         );
     }
+}
+
+fn draw_picker(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    let mut items = vec![ListItem::new(Line::from(vec![
+        " 1  ".dark_gray(),
+        format!("{:<10}", "All").bold(),
+        "every category below".dark_gray(),
+    ]))];
+    items.extend(Category::ALL.iter().enumerate().map(|(i, c)| {
+        ListItem::new(Line::from(vec![
+            format!(" {}  ", i + 2).dark_gray(),
+            format!("{:<10}", c.label()).bold(),
+            c.describe().dark_gray(),
+        ]))
+    }));
+    let list = List::new(items)
+        .block(Block::bordered().title(" Category "))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let area = area.centered(Constraint::Length(76), Constraint::Length(8));
+    f.render_stateful_widget(list, area, &mut app.picker);
+}
+
+fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    let rows: Vec<Row> = app
+        .items
+        .iter()
+        .zip(&app.marked)
+        .map(|(it, m)| {
+            let mark = if *m { "[x]" } else { "[ ]" };
+            let note = it.recommend.as_ref().map_or_else(
+                || Line::from(""),
+                |r| Line::from(vec!["(recommend) ".yellow().bold(), r.clone().dark_gray()]),
+            );
+            let row = Row::new(vec![
+                Cell::from(mark),
+                Cell::from(Line::from(scan::human(it.size)).right_aligned()),
+                Cell::from(it.category.label()),
+                Cell::from(it.kind),
+                Cell::from(scan::age(it.last_used)),
+                Cell::from(app.relative(&it.project).display().to_string()),
+                Cell::from(note),
+            ]);
+            if *m {
+                row.style(Style::new().fg(Color::LightRed))
+            } else {
+                row
+            }
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(3),
+            Constraint::Length(9),
+            Constraint::Length(8),
+            Constraint::Length(12),
+            Constraint::Length(9),
+            Constraint::Fill(1),
+            Constraint::Length(32),
+        ],
+    )
+    .header(
+        Row::new([
+            "",
+            "     SIZE",
+            "TYPE",
+            "DIR",
+            "LAST USE",
+            "PROJECT",
+            "NOTE",
+        ])
+        .style(Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
+    )
+    .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+    .block(Block::bordered());
+    f.render_stateful_widget(table, area, &mut app.table);
 }

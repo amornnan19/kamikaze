@@ -99,6 +99,9 @@ Pick a category first, **All** is the default:
 | `p` | change the default folder |
 | `q` / `Ctrl-C` | quit |
 
+SIZE is the space a delete gives back: files hard-linked from outside the
+folder (pnpm's store) count as 0.
+
 ## Develop
 
 ```bash

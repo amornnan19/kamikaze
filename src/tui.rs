@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -231,7 +230,7 @@ impl App {
                 keep.push(f);
                 continue;
             }
-            match delete_artifact(&f) {
+            match scan::delete(&f) {
                 Ok(()) => freed += f.size,
                 Err(e) => {
                     errors.push(format!("{}: {e}", scan::show(&f.path)));
@@ -266,14 +265,6 @@ impl App {
             })
             .unwrap_or(p)
     }
-}
-
-/// Remove an artifact, refusing anything that no longer looks like one.
-fn delete_artifact(f: &Found) -> io::Result<()> {
-    if !scan::still_deletable(f) {
-        return Err(io::Error::other("no longer safe to delete, skipped"));
-    }
-    fs::remove_dir_all(&f.path)
 }
 
 pub fn run(start: Start, preset: Option<Vec<Category>>) -> io::Result<()> {

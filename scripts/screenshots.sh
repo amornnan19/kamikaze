@@ -1,0 +1,95 @@
+#!/bin/sh
+# Regenerate assets/picker.png and assets/results.png from the real TUI.
+#
+# Builds a demo tree of fake projects under /tmp/kamikaze-demo, drives the
+# release binary in tmux, captures each screen with colours, renders it as a
+# terminal window (Catppuccin Frappé) and screenshots it with headless Chrome.
+#
+# Needs: tmux, python3, and chrome-headless (~/.local/bin) or CHROME=<binary>.
+# Usage: make screenshots
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+DEMO=/tmp/kamikaze-demo
+WORK=$(mktemp -d)
+BIN="$ROOT/target/release/kamikaze"
+CHROME=${CHROME:-chrome-headless}
+COLS=120
+ROWS=19
+
+cargo build --release --manifest-path "$ROOT/Cargo.toml" -q
+
+# Demo tree: one project per category, sizes and ages chosen so the screen
+# shows sizes, (recommend) and (locked) rows.
+rm -rf "$DEMO"
+mkdir -p "$DEMO"
+cd "$DEMO"
+blob() { mkdir -p "$(dirname "$1")"; head -c "$2" /dev/zero > "$1"; }
+age() { stamp=$1; shift; touch -t "$stamp" "$@"; }
+
+mkdir -p webshop/app
+echo '{"dependencies":{"next":"15.0.0"}}' > webshop/package.json
+touch webshop/pnpm-lock.yaml
+blob webshop/node_modules/next/dist.bin 150000000
+blob webshop/node_modules/react/index.bin 40000000
+blob webshop/.next/cache/webpack.bin 90000000
+age 202610150000 webshop/node_modules webshop/node_modules/next webshop/node_modules/react webshop/.next webshop/.next/cache
+
+mkdir -p api-gateway/src
+echo '{"dependencies":{"@nestjs/core":"10"}}' > api-gateway/package.json
+echo '{}' > api-gateway/nest-cli.json
+touch api-gateway/yarn.lock
+blob api-gateway/node_modules/@nestjs/core.bin 120000000
+blob api-gateway/dist/main.js 6000000
+age 202611270000 api-gateway/node_modules api-gateway/node_modules/@nestjs api-gateway/dist
+
+mkdir -p blog
+touch blog/artisan blog/composer.lock blog/package-lock.json
+echo '{}' > blog/composer.json
+echo '{}' > blog/package.json
+blob blog/vendor/laravel/framework.bin 55000000
+blob blog/node_modules/vite/vite.bin 70000000
+blob blog/storage/framework/views/compiled.php 2000000
+age 202609200000 blog/vendor blog/vendor/laravel blog/node_modules blog/node_modules/vite blog/storage/framework/views
+
+mkdir -p engine
+printf '[package]\nname="engine"\n' > engine/Cargo.toml
+blob engine/target/debug/engine 260000000
+blob engine/target/release/engine 90000000
+echo '{}' > engine/target/.rustc_info.json
+age 202611180000 engine/target engine/target/release engine/target/debug
+
+mkdir -p old-cli
+printf '[package]\nname="old-cli"\n' > old-cli/Cargo.toml
+blob old-cli/target/debug/old-cli 110000000
+echo '{}' > old-cli/target/.rustc_info.json
+age 202608010000 old-cli/target old-cli/target/debug
+
+mkdir -p landing
+echo '{}' > landing/package.json
+blob landing/node_modules/tailwindcss/lib.bin 35000000
+age 202611250000 landing/node_modules landing/node_modules/tailwindcss
+
+# Drive the TUI. An explicit PATH skips the first-run folder screen.
+tmux kill-session -t kamikaze-shot 2>/dev/null || true
+tmux new-session -d -s kamikaze-shot -x $COLS -y $ROWS "$BIN $DEMO"
+sleep 1
+tmux capture-pane -ept kamikaze-shot > "$WORK/picker.ans"
+tmux send-keys -t kamikaze-shot Enter
+sleep 2
+tmux send-keys -t kamikaze-shot r
+sleep 0.3
+tmux send-keys -t kamikaze-shot j
+sleep 0.3
+tmux capture-pane -ept kamikaze-shot > "$WORK/results.ans"
+tmux send-keys -t kamikaze-shot q
+tmux kill-session -t kamikaze-shot 2>/dev/null || true
+
+for shot in picker results; do
+  python3 "$ROOT/scripts/render_terminal.py" "$WORK/$shot.ans" "$WORK/$shot.html" kamikaze
+  "$CHROME" --headless=new --screenshot="$ROOT/assets/$shot.png" --window-size=1130,480 \
+    --force-device-scale-factor=2 --hide-scrollbars "file://$WORK/$shot.html" 2>/dev/null
+  echo "wrote assets/$shot.png"
+done
+
+rm -rf "$DEMO" "$WORK"

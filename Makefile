@@ -2,7 +2,7 @@ BIN := target/release/kamikaze
 PREFIX ?= $(HOME)/.local
 ARGS ?=
 
-.PHONY: help run list build test lint install uninstall clean
+.PHONY: help run list build test lint install uninstall clean screenshots
 
 help: ## Show available targets
 	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-10s %s\n", $$1, $$2}'
@@ -32,3 +32,6 @@ uninstall: ## Remove the installed binary
 
 clean: ## Remove build outputs
 	cargo clean
+
+screenshots: ## Regenerate the README images from the real TUI
+	sh scripts/screenshots.sh

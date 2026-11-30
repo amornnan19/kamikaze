@@ -92,6 +92,11 @@ blob pocket-app/build/app/outputs.bin 80000000
 blob pocket-app/.dart_tool/package_config.bin 3000000
 age 202611010000 pocket-app/build pocket-app/build/app pocket-app/.dart_tool
 
+mkdir -p billing
+echo '<project/>' > billing/pom.xml
+blob billing/target/classes/app.bin 25000000
+age 202611050000 billing/target billing/target/classes
+
 # Drive the TUI. An explicit PATH skips the first-run folder screen.
 tmux kill-session -t kamikaze-shot 2>/dev/null || true
 tmux new-session -d -s kamikaze-shot -x $COLS -y $ROWS "$BIN $DEMO"

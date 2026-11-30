@@ -1858,6 +1858,24 @@ mod tests {
     }
 
     #[test]
+    fn a_dir_claimed_by_two_categories_is_listed_once() {
+        let root = tmp("dup");
+        layout(
+            &root,
+            &[
+                "app/pubspec.yaml",
+                "app/pubspec.lock",
+                "app/build.gradle",
+                "app/build/x",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        // Flutter comes before JVM in `Category::ALL`, so it owns the row.
+        assert_eq!(rel(&found, &root), [("app/build".into(), "Flutter")]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn git_error_in_a_repo_locks() {
         let root = tmp("giterr");
         let proj = root.join("proj");

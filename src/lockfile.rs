@@ -52,7 +52,7 @@ impl Json {
         }
     }
 
-    fn members(&self) -> Option<&[(String, Json)]> {
+    pub(crate) fn members(&self) -> Option<&[(String, Json)]> {
         match self {
             Json::Obj(m) => Some(m),
             _ => None,
@@ -442,7 +442,7 @@ fn finish_name(name: &mut Option<String>, spec_seen: &mut bool) -> Option<()> {
 /// Split `key: rest` where the key is bare, `'single'` or `"double"` quoted.
 /// `None` when the line is not that shape or uses escapes this reader does not
 /// handle. The rest is trimmed.
-fn split_key(line: &str) -> Option<(String, &str)> {
+pub(crate) fn split_key(line: &str) -> Option<(String, &str)> {
     let (key, after) = match line.chars().next()? {
         q @ ('\'' | '"') => {
             let body = &line[1..];
@@ -473,7 +473,7 @@ fn split_key(line: &str) -> Option<(String, &str)> {
 /// A YAML scalar as pnpm writes it: bare or in one layer of matching quotes.
 /// `None` for flow collections, block scalars, anchors, aliases, tags,
 /// comments and escapes.
-fn unquote(v: &str) -> Option<String> {
+pub(crate) fn unquote(v: &str) -> Option<String> {
     let v = v.trim();
     let first = v.chars().next()?;
     match first {

@@ -29,11 +29,14 @@ restore puts back exactly. Anything else shows as
 
 - `node_modules/` or `vendor/` with no lockfile next to its `package.json` or
   `composer.json` (a monorepo's root lockfile counts), since a reinstall could
-  pull different versions, or whose lockfile is older than the manifest and no
-  longer records the same dependency ranges (npm and pnpm lockfiles are read to
-  tell a version bump from a dependency change; others go by age), and only
-  when `pnpm-workspace.yaml`, `.pnpmfile.cjs`, `.npmrc` and the workspace root
-  `package.json` are no newer than the lockfile
+  pull different versions
+- `node_modules/` or `vendor/` whose lockfile is older than its manifest and no
+  longer records the same dependency ranges (npm and pnpm lockfiles are read;
+  others, `composer.lock` included, go by age)
+- `node_modules/` whose lockfile is older than another file that decides the
+  install: `.npmrc`, and for pnpm `pnpm-workspace.yaml` (here or in a parent
+  workspace), `.pnpmfile.cjs` or a custom pnpmfile, patch files, and the
+  workspace root `package.json` when its dependency ranges changed
 - a Rust `target/` with no `Cargo.toml`, which could not be rebuilt
 - a NestJS `dist/` with no `src/` to rebuild it from
 - a folder that changed in the last 10 minutes, which a dev server or build

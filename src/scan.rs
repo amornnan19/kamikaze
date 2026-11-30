@@ -212,17 +212,23 @@ pub fn project_categories(dir: &Path) -> Vec<Category> {
     cats
 }
 
-/// Does `dir` hold a .NET project file? A `.sln` alone is not a project.
+/// The .NET project file (`.csproj`, `.fsproj` or `.vbproj`) in `dir`, the
+/// first by name when there are several. A `.sln` alone is not a project.
+fn dotnet_project_file(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|x| matches!(x.to_str(), Some("csproj" | "fsproj" | "vbproj")))
+        })
+        .min()
+}
+
 fn has_dotnet_project(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    rd.flatten().any(|e| {
-        let path = e.path();
-        path.extension()
-            .is_some_and(|x| matches!(x.to_str(), Some("csproj" | "fsproj" | "vbproj")))
-            && e.file_type().is_ok_and(|t| t.is_file())
-    })
+    dotnet_project_file(dir).is_some()
 }
 
 /// Which JS/PHP ecosystem a project dir belongs to, if any.
@@ -501,17 +507,8 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             "Package.resolved",
             "no Package.resolved, swift build may change versions",
         ),
-        (Category::Dotnet, "obj")
-            if !project.join("packages.lock.json").is_file()
-                && find_up(
-                    project,
-                    "Directory.Packages.props",
-                    &["Directory.Packages.props"],
-                )
-                .is_none() =>
-        {
-            Some("no packages.lock.json, restore may change versions".to_string())
-        }
+        (Category::Dotnet, "obj") => dotnet_lock_reason(project),
+        (Category::Dotnet, "bin") => dotnet_bin_reason(project),
         (Category::Go, "go vendor") => lock_reason(
             project,
             "go.mod",
@@ -562,6 +559,70 @@ fn contains_git(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Why `obj/` could not be restored exactly: neither `packages.lock.json` nor
+/// central package management, or a lockfile older than the project file.
+fn dotnet_lock_reason(project: &Path) -> Option<String> {
+    let lock = project.join("packages.lock.json");
+    if lock.is_file() {
+        let manifest = dotnet_project_file(project)?;
+        return stale_reason(&manifest, &lock);
+    }
+    let central = find_up(
+        project,
+        "Directory.Packages.props",
+        &["Directory.Packages.props"],
+    );
+    central
+        .is_none()
+        .then(|| "no packages.lock.json, restore may change versions".to_string())
+}
+
+/// `bin/` holds build output, but apps also write runtime data there (a
+/// SQLite file, uploads). Files written well after the last build are not
+/// output, so they lock it; so does a missing `obj/` to compare against.
+fn dotnet_bin_reason(project: &Path) -> Option<String> {
+    let obj = project.join("obj");
+    if !obj.is_dir() {
+        return Some("no obj/, cannot tell build output from app data".to_string());
+    }
+    let written_later = match (
+        newest_file_mtime(&project.join("bin")),
+        newest_file_mtime(&obj),
+    ) {
+        (Some(bin), Some(obj)) => bin.duration_since(obj).is_ok_and(|d| d > BUILD_SLACK),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if written_later {
+        return Some("has files written after the last build, may be app data".to_string());
+    }
+    dotnet_lock_reason(project)
+}
+
+/// Files in `bin/` up to this much newer than the newest file in `obj/` still
+/// count as written by the build.
+const BUILD_SLACK: Duration = Duration::from_secs(60);
+
+/// Newest mtime of any file under `dir`. Symlinks are not followed.
+fn newest_file_mtime(dir: &Path) -> Option<SystemTime> {
+    let mut newest = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.path().symlink_metadata() else {
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(e.path());
+            } else if let Ok(t) = md.modified() {
+                newest = newest.max(Some(t));
+            }
+        }
+    }
+    newest
 }
 
 /// Lock reason for a project with one manifest and one lockfile next to it:
@@ -1598,10 +1659,10 @@ mod tests {
                 ("web/obj".into(), ".NET"),
             ]
         );
-        // Only `web/obj` has packages.lock.json; the rest of `obj` is locked.
+        // Only `web` has packages.lock.json and both dirs, so only it is free.
         assert!(find(&found, "web/obj").blocked.is_none());
         assert!(find(&found, "web/bin").blocked.is_none());
-        assert!(find(&found, "vb/bin").blocked.is_none());
+        assert!(find(&found, "vb/bin").blocked.is_some());
         assert!(find(&found, "fs/obj").blocked.is_some());
         assert!(still_deletable(find(&found, "web/obj")));
         assert!(!still_deletable(find(&found, "fs/obj")));
@@ -1625,6 +1686,51 @@ mod tests {
         assert!(why().is_some());
         layout(&root, &["src/app/packages.lock.json"]);
         assert!(why().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dotnet_bin_locks_on_app_data_or_stale_inputs() {
+        let root = tmp("dnbin");
+        let app = root.join("app");
+        let why = || safety(Category::Dotnet, "bin", &app, &app.join("bin"));
+        let hour = Duration::from_secs(3600);
+        let now = SystemTime::now();
+        layout(
+            &root,
+            &[
+                "app/App.csproj",
+                "app/packages.lock.json",
+                "app/obj/x",
+                "app/bin/Debug/net8.0/App.dll",
+                "app/bin/Debug/net8.0/app.db",
+            ],
+        );
+        // Everything written together: build output only.
+        assert!(why().is_none());
+        // Runtime data written an hour after the build.
+        set_mtime(&app.join("obj/x"), now - 2 * hour);
+        set_mtime(&app.join("bin/Debug/net8.0/App.dll"), now - 2 * hour);
+        set_mtime(&app.join("bin/Debug/net8.0/app.db"), now - hour);
+        assert!(why().unwrap().contains("written after the last build"));
+        // Within the slack of the build it is still output.
+        set_mtime(
+            &app.join("bin/Debug/net8.0/app.db"),
+            now - 2 * hour + Duration::from_secs(30),
+        );
+        assert!(why().is_none());
+        // A stale project file against the lockfile locks.
+        set_mtime(&app.join("packages.lock.json"), now - 3 * hour);
+        assert!(
+            why()
+                .unwrap()
+                .contains("packages.lock.json older than App.csproj")
+        );
+        let obj_why = || safety(Category::Dotnet, "obj", &app, &app.join("obj"));
+        assert!(obj_why().unwrap().contains("packages.lock.json older"));
+        // Without obj/ there is nothing to compare against.
+        fs::remove_dir_all(app.join("obj")).unwrap();
+        assert!(why().unwrap().contains("no obj/"));
         fs::remove_dir_all(root).unwrap();
     }
 

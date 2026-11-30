@@ -97,6 +97,12 @@ echo '<project/>' > billing/pom.xml
 blob billing/target/classes/app.bin 25000000
 age 202611050000 billing/target billing/target/classes
 
+mkdir -p ios-client
+echo "platform :ios" > ios-client/Podfile
+touch ios-client/Podfile.lock
+blob ios-client/Pods/Alamofire/lib.bin 35000000
+age 202610250000 ios-client/Pods ios-client/Pods/Alamofire
+
 # Drive the TUI. An explicit PATH skips the first-run folder screen.
 tmux kill-session -t kamikaze-shot 2>/dev/null || true
 tmux new-session -d -s kamikaze-shot -x $COLS -y $ROWS "$BIN $DEMO"

@@ -21,6 +21,10 @@ use crate::scan::{self, Category, Found};
 
 const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
 
+/// Cursor row style. A solid colour pair rather than REVERSED, so dim and
+/// coloured spans in the row do not turn into patchy backgrounds.
+const HIGHLIGHT: Style = Style::new().fg(Color::Black).bg(Color::Blue);
+
 enum Mode {
     Pick,
     Scanning(Receiver<Vec<Found>>),
@@ -388,7 +392,7 @@ fn draw_picker(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
     }));
     let list = List::new(items)
         .block(Block::bordered().title(" Category "))
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_style(HIGHLIGHT)
         .highlight_symbol("> ");
     let area = area.centered(Constraint::Length(76), Constraint::Length(8));
     f.render_stateful_widget(list, area, &mut app.picker);
@@ -409,7 +413,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
         Cell::from(""),
         Cell::from("Select all"),
         Cell::from(""),
-        Cell::from(format!("{all_n} deletable dirs")),
+        Cell::from(format!("{all_n} dirs")),
         Cell::from(""),
     ])
     .style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
@@ -457,7 +461,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
             Constraint::Length(12),
             Constraint::Length(9),
             Constraint::Fill(1),
-            Constraint::Length(56),
+            Constraint::Max(54),
         ],
     )
     .header(
@@ -472,7 +476,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
         ])
         .style(Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
     )
-    .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+    .row_highlight_style(HIGHLIGHT)
     .block(Block::bordered());
     f.render_stateful_widget(table, area, &mut app.table);
 }

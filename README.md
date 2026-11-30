@@ -29,6 +29,9 @@ Everything kamikaze lets you delete is something the next `cargo build`,
 - a folder that changed in the last 10 minutes, which a dev server or build
   may be using
 - a folder containing files tracked by git
+- a folder inside a git repo that git cannot read (for example a worktree
+  whose main checkout was moved or pruned), since kamikaze cannot prove
+  nothing in it is tracked
 
 Each check runs again right before deletion. Symlinks are never followed, and
 folders untouched for 30 days or more are marked **(recommend)**.

@@ -47,15 +47,16 @@ restore puts back exactly. Anything else shows as
 - a Python `.venv/` or `venv/` with no lockfile (`uv.lock`, `poetry.lock`,
   `Pipfile.lock` or `pdm.lock`) or one older than its manifest; a hand-written
   `requirements.txt` does not count, as it leaves transitive versions free
-- a Go `vendor/` with no `go.sum`
-- a Flutter `build/` or `.dart_tool/` with no `pubspec.lock`
-- CocoaPods `Pods/` with no `Podfile.lock`
-- SwiftPM `.build/` with no `Package.resolved`
-- .NET `obj/` or `bin/` with no `packages.lock.json` (or
-  `Directory.Packages.props` above it), or with a lockfile older than the
-  project file
-- .NET `bin/` holding files written after the last build, which may be app
-  data such as a SQLite file, or with no `obj/` to compare against
+- a Go `vendor/` with no `go.sum`, or one older than `go.mod`
+- a Flutter `build/` or `.dart_tool/` with no `pubspec.lock`, or one older
+  than `pubspec.yaml`
+- CocoaPods `Pods/` with no `Podfile.lock`, or one older than the `Podfile`
+- SwiftPM `.build/` with no `Package.resolved`, or one older than
+  `Package.swift`
+- .NET `obj/` with no `packages.lock.json` (or `Directory.Packages.props`
+  above it), or with a lockfile older than the project file
+- .NET `bin/`, always: apps run from it write data there (a SQLite file,
+  logs) that a build does not recreate
 - a Gradle `build/` or `.gradle/` with no Gradle build file, or a Maven
   `target/` with no `pom.xml`
 

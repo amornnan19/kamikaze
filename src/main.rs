@@ -40,13 +40,15 @@ Where to scan, first match wins:
        (kept in ~/.config/kamikaze/paths)
     4. nothing saved yet: the TUI asks which folder to use
 
-Opens a TUI: pick a category (All, Rust, Node.js, Next.js, NestJS, Laravel),
+Opens a TUI: pick a category (All, Rust, Node.js, Next.js, NestJS, Laravel,
+Python),
 then mark dirs to delete. Dirs unused for 30+ days are marked (recommend).
 Only dirs that the next build/install recreates exactly can be deleted.
 Anything else (no lockfile, no Cargo.toml, no src/) is shown as (locked).
 
 OPTIONS:
-    -c, --category <LIST>  skip the picker: all, rust, node, next, nest, laravel
+    -c, --category <LIST>  skip the picker: all, rust, node, next, nest, laravel,
+                           python
                            (comma separated)
     -s, --save PATH...     make PATHs the default folders and exit
         --where            print the default folders and where they come from
@@ -327,11 +329,11 @@ mod tests {
 
     #[test]
     fn categories() {
-        assert_eq!(parse_categories("all").unwrap().len(), 5);
+        assert_eq!(parse_categories("all").unwrap().len(), Category::ALL.len());
         assert_eq!(
             parse_categories("next, laravel,next").unwrap(),
             [Category::Next, Category::Laravel]
         );
-        assert!(parse_categories("go").is_err());
+        assert!(parse_categories("cobol").is_err());
     }
 }

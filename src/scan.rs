@@ -835,8 +835,10 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
     );
     let go_mod = env::var_os("GOMODCACHE").map_or_else(
         || {
+            // GOPATH may list several dirs; modules are downloaded to the first.
             env::var_os("GOPATH")
-                .map_or_else(|| h.join("go"), PathBuf::from)
+                .and_then(|g| env::split_paths(&g).find(|p| !p.as_os_str().is_empty()))
+                .unwrap_or_else(|| h.join("go"))
                 .join("pkg/mod")
         },
         PathBuf::from,

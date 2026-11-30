@@ -625,8 +625,32 @@ fn lock_is_stale(manifest: &Path, lock: &Path) -> bool {
     }
 }
 
+/// Files next to the lockfile that change what an install resolves without
+/// being a dependency spec, so a lockfile older than any of them cannot be
+/// trusted even when its specs match `package.json`:
+/// - `pnpm-workspace.yaml`: pnpm reads `overrides` and catalogs from it, even
+///   in a single project;
+/// - `.pnpmfile.cjs`: `readPackage` hooks rewrite dependencies;
+/// - `.npmrc`: registry, `lockfile=false` and similar settings.
+///
+/// Also checked, outside this list: the project's own `.npmrc`, and the
+/// lockfile dir's `package.json` for a workspace member (its `overrides` or
+/// `pnpm` keys apply to every member).
+const RESOLUTION_INPUTS: [&str; 3] = ["pnpm-workspace.yaml", ".pnpmfile.cjs", ".npmrc"];
+
+/// Is `input` newer than `lock`, or impossible to judge? A missing file is
+/// not an input at all. A symlink or an unreadable file counts as newer: its
+/// age says nothing about when its target last changed.
+fn input_is_newer(input: &Path, lock: &Path) -> bool {
+    match input.symlink_metadata() {
+        Ok(md) => md.file_type().is_symlink() || lock_is_stale(input, lock),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Does the npm or pnpm lockfile `lock` record the same dependency specs as
-/// the `package.json` of `project`? Any doubt (a symlink, a huge file, an
+/// the `package.json` of `project`, with nothing else that feeds resolution
+/// changed since it was written? Any doubt (a symlink, a huge file, an
 /// unreadable one, a project outside the lockfile's dir, a format that is not
 /// understood) answers `false`, which keeps the lock.
 fn lockfile_vouches(project: &Path, lock: &Path) -> bool {
@@ -646,6 +670,19 @@ fn lockfile_vouches(project: &Path, lock: &Path) -> bool {
             },
             _ => return false,
         }
+    }
+    let Some(base) = lock.parent() else {
+        return false;
+    };
+    let mut inputs: Vec<PathBuf> = RESOLUTION_INPUTS.iter().map(|n| base.join(n)).collect();
+    if !importer.is_empty() {
+        // Only its age matters: whatever the root manifest says, it was
+        // already an input when the lockfile was written if it is not newer.
+        inputs.push(base.join("package.json"));
+        inputs.push(project.join(".npmrc"));
+    }
+    if inputs.iter().any(|i| input_is_newer(i, lock)) {
+        return false;
     }
     let read = |p: &Path| {
         let md = p.symlink_metadata().ok()?;
@@ -2639,6 +2676,8 @@ mod tests {
         fs::write(root.join("pnpm-lock.yaml"), PNPM_WS_LOCK).unwrap();
         let old = SystemTime::now() - Duration::from_secs(48 * 3600);
         set_mtime(&root.join("pnpm-lock.yaml"), old);
+        // The root manifest is no newer than the lockfile.
+        set_mtime(&root.join("package.json"), old);
         let web = root.join("apps/web");
         layout(&web, &["node_modules/x/y.js"]);
         let ui = root.join("packages/ui");
@@ -2676,6 +2715,117 @@ mod tests {
         fs::write(other.join("package.json"), r#"{"name": "o"}"#).unwrap();
         set_mtime(&other.join("package.json"), newer);
         assert!(node_why(&other).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A pnpm workspace with `apps/web` whose lockfile matches its manifest
+    /// but is stale by mtime, plus the lock and root times for the cases.
+    fn vouching_workspace(root: &Path) -> (PathBuf, SystemTime) {
+        layout(root, &["node_modules/x/y.js"]);
+        fs::write(root.join("package.json"), r#"{"name": "root"}"#).unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), PNPM_WS_LOCK).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        set_mtime(&root.join("pnpm-lock.yaml"), old);
+        set_mtime(&root.join("package.json"), old);
+        let web = root.join("apps/web");
+        layout(&web, &["node_modules/x/y.js"]);
+        fs::write(
+            web.join("package.json"),
+            pkg("2.0.0", r#""left-pad": "^1.3.0""#),
+        )
+        .unwrap();
+        set_mtime(&web.join("package.json"), old + Duration::from_secs(3600));
+        (web, old)
+    }
+
+    #[test]
+    fn a_resolution_input_newer_than_the_lockfile_keeps_the_lock() {
+        let hour = Duration::from_secs(3600);
+        // Inputs next to the lockfile, for a single project and a member.
+        // Named here, not taken from the const, so emptying it fails the test.
+        for name in ["pnpm-workspace.yaml", ".pnpmfile.cjs", ".npmrc"] {
+            let root = tmp("inputs");
+            let (web, old) = vouching_workspace(&root);
+            let input = root.join(name);
+            fs::write(&input, "x").unwrap();
+            // Older than the lockfile: it was an input when it was written.
+            set_mtime(&input, old - hour);
+            assert!(node_why(&web).is_none(), "{name} older");
+            // Newer: it may change what a reinstall resolves.
+            set_mtime(&input, old + hour);
+            let why = node_why(&web);
+            assert!(
+                why.unwrap().contains("pnpm-lock.yaml older"),
+                "{name} newer"
+            );
+            // The same for the project that is the lockfile's own dir.
+            let single = tmp("inputsingle");
+            stale_project(
+                &single,
+                "pnpm-lock.yaml",
+                PNPM_LOCK,
+                &pkg("1.0.1", r#""left-pad": "^1.3.0""#),
+            );
+            let input = single.join(name);
+            fs::write(&input, "x").unwrap();
+            let lock_time = fs::metadata(single.join("pnpm-lock.yaml"))
+                .unwrap()
+                .modified()
+                .unwrap();
+            set_mtime(&input, lock_time - hour);
+            assert!(node_why(&single).is_none(), "{name} single older");
+            set_mtime(&input, lock_time + hour);
+            assert!(node_why(&single).is_some(), "{name} single newer");
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(single).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_workspace_member_depends_on_the_root_manifest_and_its_own_npmrc() {
+        let hour = Duration::from_secs(3600);
+        let root = tmp("rootpkg");
+        let (web, old) = vouching_workspace(&root);
+        assert!(node_why(&web).is_none());
+        // The root gained `overrides` or `pnpm` after the lock was written.
+        fs::write(
+            root.join("package.json"),
+            r#"{"name": "root", "pnpm": {"overrides": {"a": "2"}}}"#,
+        )
+        .unwrap();
+        set_mtime(&root.join("package.json"), old + hour);
+        assert!(node_why(&web).unwrap().contains("pnpm-lock.yaml older"));
+        // The same root, no newer than the lockfile, is a past input: it
+        // does not lock, whatever it says.
+        set_mtime(&root.join("package.json"), old - hour);
+        assert!(node_why(&web).is_none());
+        // The member's own .npmrc counts too.
+        fs::write(web.join(".npmrc"), "x").unwrap();
+        set_mtime(&web.join(".npmrc"), old + hour);
+        assert!(node_why(&web).is_some());
+        set_mtime(&web.join(".npmrc"), old - hour);
+        assert!(node_why(&web).is_none());
+        // A project that is the lockfile's own dir has no separate root.
+        fs::write(root.join("package.json"), pkg("2.0.0", "")).unwrap();
+        set_mtime(&root.join("package.json"), old + hour);
+        layout(&root, &["node_modules/x/y.js"]);
+        assert!(node_why(&root).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_resolution_input_keeps_the_lock() {
+        let root = tmp("inputlink");
+        let (web, old) = vouching_workspace(&root);
+        let real = root.join("real-workspace.yaml");
+        fs::write(&real, "packages: []").unwrap();
+        // The target is older than the lockfile; the link still cannot say
+        // when it last changed.
+        set_mtime(&real, old - Duration::from_secs(3600));
+        std::os::unix::fs::symlink(&real, root.join("pnpm-workspace.yaml")).unwrap();
+        assert!(node_why(&web).unwrap().contains("pnpm-lock.yaml older"));
+        fs::remove_file(root.join("pnpm-workspace.yaml")).unwrap();
+        assert!(node_why(&web).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

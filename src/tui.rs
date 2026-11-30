@@ -295,7 +295,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         .collect::<Vec<_>>()
         .join(", ");
     let mut head = vec![Line::from(vec![
-        " rust-cleaner ".bold().black().on_light_red(),
+        " 神風 kamikaze ".bold().black().on_light_red(),
         format!("  {roots}").into(),
     ])];
 

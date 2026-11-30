@@ -458,7 +458,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = env::temp_dir().join(format!("rust-cleaner-{name}-{}", std::process::id()));
+        let d = env::temp_dir().join(format!("kamikaze-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

@@ -1,4 +1,4 @@
-BIN := target/release/rust-cleaner
+BIN := target/release/kamikaze
 PREFIX ?= $(HOME)/.local
 ARGS ?=
 
@@ -25,10 +25,10 @@ lint: ## Run clippy and rustfmt check
 
 install: build ## Install to $(PREFIX)/bin
 	install -d $(PREFIX)/bin
-	install -m 755 $(BIN) $(PREFIX)/bin/rust-cleaner
+	install -m 755 $(BIN) $(PREFIX)/bin/kamikaze
 
 uninstall: ## Remove the installed binary
-	rm -f $(PREFIX)/bin/rust-cleaner
+	rm -f $(PREFIX)/bin/kamikaze
 
 clean: ## Remove build outputs
 	cargo clean

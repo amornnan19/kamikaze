@@ -1,4 +1,4 @@
-//! rust-cleaner: find bloated build outputs and dependency dirs of Rust,
+//! kamikaze: find bloated build outputs and dependency dirs of Rust,
 //! Node.js, Next.js, NestJS and Laravel projects, and clean them up.
 
 mod scan;
@@ -24,10 +24,10 @@ struct Opts {
 
 fn usage() -> String {
     format!(
-        "rust-cleaner - find and delete bloated build outputs and dependency dirs
+        "kamikaze - find and delete bloated build outputs and dependency dirs
 
 USAGE:
-    rust-cleaner [OPTIONS] [PATH...]      (default PATH: ~/{DEFAULT_ROOT})
+    kamikaze [OPTIONS] [PATH...]      (default PATH: ~/{DEFAULT_ROOT})
 
 Opens a TUI: pick a category (All, Rust, Node.js, Next.js, NestJS, Laravel),
 then mark dirs to delete. Dirs unused for 30+ days are marked (recommend).

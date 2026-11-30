@@ -15,6 +15,7 @@ careful about what it lets you delete.
 | NestJS | `dist/`, `node_modules/` |
 | Laravel | `vendor/`, `node_modules/`, `storage/framework/views` |
 | Python | `.venv/`, `venv/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.nox/` |
+| Go | `vendor/` |
 
 ## Safe by default
 
@@ -86,7 +87,7 @@ kamikaze --list --global      # text report, including ~/.cargo, ~/.npm and comp
 
 Pick a category first, **All** is the default:
 
-![Category picker with All, Rust, Node.js, Next.js, NestJS, Laravel and Python](assets/picker.png)
+![Category picker with All, Rust, Node.js, Next.js, NestJS, Laravel, Python and Go](assets/picker.png)
 
 | Key | Action |
 |---|---|

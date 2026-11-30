@@ -211,21 +211,44 @@ fn find_up(dir: &Path, manifest: &str, locks: &[&str]) -> bool {
     false
 }
 
+/// What git says about the files under an artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitState {
+    /// Not inside a git repository.
+    NoRepo,
+    /// Inside a repository and git confirms nothing under the path is tracked.
+    Untracked,
+    /// Git reports tracked files under the path.
+    Tracked,
+    /// Inside a repository, but git could not answer (failed to run, or
+    /// exited non-zero, e.g. a worktree whose gitdir was pruned).
+    Unknown,
+}
+
 /// Does git track any file under `path`? Deleting tracked files would show
 /// up as changes and could lose uncommitted edits, so those are locked.
-fn git_tracks(project: &Path, path: &Path) -> bool {
-    let in_repo = project.ancestors().any(|d| d.join(".git").exists());
+fn git_state(project: &Path, path: &Path) -> GitState {
+    // `symlink_metadata`, not `exists`: a `.git` symlink to a missing gitdir
+    // still means a repo is here, and git failing on it must lock.
+    let in_repo = project
+        .ancestors()
+        .any(|d| d.join(".git").symlink_metadata().is_ok());
     if !in_repo {
-        return false;
+        return GitState::NoRepo;
     }
-    std::process::Command::new("git")
+    let out = std::process::Command::new("git")
         .arg("-C")
         .arg(project)
         .args(["ls-files", "-z", "--"])
         .arg(path)
         .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+        .output();
+    match out {
+        Err(_) => GitState::Unknown,
+        Ok(o) if !o.status.success() => GitState::Unknown,
+        Ok(o) if o.stdout.is_empty() => GitState::Untracked,
+        Ok(_) => GitState::Tracked,
+    }
 }
 
 /// Why deleting this artifact would not be a clean, lossless rebuild.
@@ -255,8 +278,12 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
     if recent {
         return Some("changed in the last 10 min, may be in use".into());
     }
-    if git_tracks(project, path) {
-        return Some("contains files tracked by git".into());
+    match git_state(project, path) {
+        GitState::Tracked => return Some("contains files tracked by git".into()),
+        GitState::Unknown => {
+            return Some("git could not read this repo, cannot prove nothing is tracked".into());
+        }
+        GitState::NoRepo | GitState::Untracked => {}
     }
     None
 }
@@ -464,6 +491,18 @@ mod tests {
         d
     }
 
+    fn git_init(dir: &Path) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q"])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git init {dir:?}");
+    }
+
     fn all() -> HashSet<Category> {
         Category::ALL.into_iter().collect()
     }
@@ -512,7 +551,7 @@ mod tests {
         let root = tmp("eco");
         let mk = |p: &str| fs::create_dir_all(root.join(p)).unwrap();
         let wr = |p: &str, s: &str| fs::write(root.join(p), s).unwrap();
-        mk(".git");
+        git_init(&root);
         mk("plain/node_modules/left-pad");
         wr("plain/package.json", "{}");
         wr("plain/package-lock.json", "{}");
@@ -565,7 +604,7 @@ mod tests {
         let root = tmp("safety");
         let mk = |p: &str| fs::create_dir_all(root.join(p)).unwrap();
         let wr = |p: &str, s: &str| fs::write(root.join(p), s).unwrap();
-        mk(".git");
+        git_init(&root);
         // No lockfile anywhere up to the repo root.
         mk("nolock/node_modules");
         wr("nolock/package.json", "{}");
@@ -631,7 +670,7 @@ mod tests {
                 .success();
             assert!(ok, "git {args:?}");
         };
-        git(&["init", "-q"]);
+        git_init(&root);
         fs::create_dir_all(root.join("shop/vendor/pkg")).unwrap();
         fs::write(root.join("shop/vendor/pkg/a.php"), "<?php").unwrap();
         fs::write(root.join("shop/artisan"), "").unwrap();
@@ -643,6 +682,41 @@ mod tests {
         git(&["add", "-f", "shop/vendor/pkg/a.php"]);
         let why = safety(Category::Laravel, "vendor", &shop, &vendor);
         assert!(why.unwrap().contains("tracked by git"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_error_in_a_repo_locks() {
+        let root = tmp("giterr");
+        let proj = root.join("proj");
+        fs::create_dir_all(proj.join("target/debug")).unwrap();
+        fs::write(proj.join("Cargo.toml"), "").unwrap();
+        fs::write(proj.join("target/debug/x"), "x").unwrap();
+        // A worktree whose gitdir was pruned: `.git` is a file to nowhere.
+        fs::write(proj.join(".git"), "gitdir: /nonexistent/kamikaze-test\n").unwrap();
+        let why = safety(Category::Rust, "target", &proj, &proj.join("target"));
+        assert!(why.unwrap().contains("git could not read"));
+
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let t = found
+            .iter()
+            .find(|f| f.path.ends_with("proj/target"))
+            .unwrap();
+        assert!(t.blocked.is_some());
+        assert!(!still_deletable(t));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dangling_git_symlink_locks() {
+        let root = tmp("gitlink");
+        let proj = root.join("proj");
+        fs::create_dir_all(proj.join("target/debug")).unwrap();
+        fs::write(proj.join("Cargo.toml"), "").unwrap();
+        // The gitdir lives on a volume that is not mounted.
+        std::os::unix::fs::symlink(root.join("gone/proj.git"), proj.join(".git")).unwrap();
+        let why = safety(Category::Rust, "target", &proj, &proj.join("target"));
+        assert!(why.unwrap().contains("git could not read"));
         fs::remove_dir_all(root).unwrap();
     }
 

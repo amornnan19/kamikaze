@@ -346,7 +346,11 @@ fn is_bare(repo: &Path) -> bool {
 pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<String> {
     let reason = match kind {
         "target" if !project.join("Cargo.toml").is_file() => {
-            Some("no Cargo.toml, could not be rebuilt".to_string())
+            if path.file_name().is_some_and(|n| n == "target") {
+                Some("no Cargo.toml, could not be rebuilt".to_string())
+            } else {
+                Some("shared target dir, no Cargo.toml next to it".to_string())
+            }
         }
         "node_modules" => match find_up(project, "package.json", &JS_LOCKS) {
             None => Some("no lockfile, reinstall may change versions".to_string()),
@@ -654,10 +658,19 @@ mod tests {
         cargo_tag(&root.join("b/target"));
         fs::create_dir_all(root.join("c/target/debug")).unwrap();
 
+        // A shared target dir (custom name) has both markers but no Cargo.toml.
+        fs::create_dir_all(root.join("shared-out")).unwrap();
+        fs::write(root.join("shared-out/.rustc_info.json"), "{}").unwrap();
+        cargo_tag(&root.join("shared-out"));
+
         let found = scan_all(std::slice::from_ref(&root), &all(), false);
         assert_eq!(
             rel(&found, &root),
-            [("a/target".into(), "Rust"), ("b/target".into(), "Rust")]
+            [
+                ("a/target".into(), "Rust"),
+                ("b/target".into(), "Rust"),
+                ("shared-out".into(), "Rust")
+            ]
         );
         let a = found.iter().find(|f| f.path.ends_with("a/target")).unwrap();
         assert!(a.blocked.is_none());
@@ -668,6 +681,17 @@ mod tests {
         assert!(b.blocked.is_some());
         assert!(b.recommend.is_none());
         assert!(!still_deletable(b));
+        let shared = found
+            .iter()
+            .find(|f| f.path.ends_with("shared-out"))
+            .unwrap();
+        assert!(
+            shared
+                .blocked
+                .as_deref()
+                .unwrap()
+                .contains("shared target dir")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -536,7 +536,13 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
         }
         GitState::NoRepo | GitState::Untracked => {}
     }
-    if contains_git(path) {
+    // SwiftPM re-clones its checkouts from `Package.resolved`, and edited
+    // packages live in `Packages/`, outside `.build`.
+    let skip: &[&str] = match (cat, kind) {
+        (Category::Apple, "swiftpm") => &["checkouts", "repositories"],
+        _ => &[],
+    };
+    if contains_git(path, skip) {
         return Some("contains a git repo, its local commits would be lost".into());
     }
     None
@@ -545,7 +551,8 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
 /// Is there a `.git` (dir, file or symlink) anywhere under `dir`? A repo
 /// inside an artifact (e.g. `composer install --prefer-source`) can hold
 /// local commits that no reinstall brings back. Symlinks are not followed.
-fn contains_git(dir: &Path) -> bool {
+/// Subdirs of `dir` itself named in `skip` are not searched.
+fn contains_git(dir: &Path, skip: &[&str]) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
@@ -553,7 +560,8 @@ fn contains_git(dir: &Path) -> bool {
             if e.file_name() == ".git" {
                 return true;
             }
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
+            let skipped = d == dir && skip.iter().any(|n| e.file_name() == *n);
+            if !skipped && e.file_type().is_ok_and(|t| t.is_dir()) {
                 stack.push(e.path());
             }
         }
@@ -1731,6 +1739,32 @@ mod tests {
         // Without obj/ there is nothing to compare against.
         fs::remove_dir_all(app.join("obj")).unwrap();
         assert!(why().unwrap().contains("no obj/"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn swiftpm_checkouts_do_not_count_as_git_repos() {
+        let root = tmp("spmgit");
+        layout(
+            &root,
+            &[
+                "p/Package.swift",
+                "p/Package.resolved",
+                "p/.build/checkouts/dep/.git/HEAD",
+            ],
+        );
+        let p = root.join("p");
+        let why = || safety(Category::Apple, "swiftpm", &p, &p.join(".build"));
+        assert!(why().is_none());
+        layout(&root, &["p/.build/repositories/dep/.git/HEAD"]);
+        assert!(why().is_none());
+        // A repo anywhere else under .build still locks.
+        layout(&root, &["p/.build/other/.git/HEAD"]);
+        assert!(why().unwrap().contains("contains a git repo"));
+        fs::remove_dir_all(p.join(".build/other")).unwrap();
+        // The skip is for `.build/checkouts` only, not any nested `checkouts`.
+        layout(&root, &["p/.build/debug/checkouts/dep/.git/HEAD"]);
+        assert!(why().unwrap().contains("contains a git repo"));
         fs::remove_dir_all(root).unwrap();
     }
 

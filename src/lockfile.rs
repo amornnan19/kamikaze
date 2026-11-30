@@ -1,7 +1,10 @@
-//! Reading lockfiles with std only: a strict JSON parser, and (below it) the
-//! dependency specs npm and pnpm lockfiles record. Lockfiles come from cloned
-//! repos, so every reader here is bounded and answers `None` on anything it
-//! does not fully understand.
+//! Reading lockfiles with std only: a strict JSON parser, and the dependency
+//! specs npm and pnpm lockfiles record. Lockfiles come from cloned repos, so
+//! every reader here is bounded and answers `None` on anything it does not
+//! fully understand: the caller treats that as "cannot vouch", never as a match.
+
+use std::collections::BTreeMap;
+use std::path::Path;
 
 /// A parsed JSON value. Numbers stay as their source text; nothing here needs
 /// arithmetic, and keeping the text avoids float rounding questions.
@@ -45,6 +48,13 @@ impl Json {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn members(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(m) => Some(m),
             _ => None,
         }
     }
@@ -255,6 +265,263 @@ impl Parser<'_> {
     }
 }
 
+/// Dependency sections compared between a manifest and a lockfile importer.
+const SECTIONS: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+];
+
+/// name -> spec, per section, as written in the manifest. Empty sections are
+/// never stored: an empty section and an absent one mean the same.
+pub type Specs = BTreeMap<&'static str, BTreeMap<String, String>>;
+
+/// Lockfiles larger than this are not read.
+pub const MAX_LOCK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `package.json` keys that change what an install resolves beyond the plain
+/// dependency specs, so a lockfile matching the specs proves nothing.
+const MANIFEST_BAILS: [&str; 6] = [
+    "overrides",
+    "resolutions",
+    "pnpm",
+    "workspaces",
+    "bundleDependencies",
+    "bundledDependencies",
+];
+
+/// The specs a package.json asks for, or `None` when the manifest uses
+/// something this check cannot vouch for (`MANIFEST_BAILS`), or a section is
+/// not an object of strings.
+pub fn manifest_specs(package_json: &str) -> Option<Specs> {
+    let doc = parse_json(package_json)?;
+    doc.members()?;
+    if MANIFEST_BAILS.iter().any(|k| doc.get(k).is_some()) {
+        return None;
+    }
+    sections_of(&doc)
+}
+
+/// The non-empty dependency sections of a JSON object, each an object whose
+/// values are all strings.
+fn sections_of(obj: &Json) -> Option<Specs> {
+    let mut specs = Specs::new();
+    for section in SECTIONS {
+        let Some(v) = obj.get(section) else { continue };
+        let mut deps = BTreeMap::new();
+        for (name, spec) in v.members()? {
+            deps.insert(name.clone(), spec.as_str()?.to_string());
+        }
+        if !deps.is_empty() {
+            specs.insert(section, deps);
+        }
+    }
+    Some(specs)
+}
+
+/// Specs an npm lockfile (lockfileVersion 2 or 3) records for `importer`
+/// (`""` for the lockfile's own dir, else a relative path like `apps/web`).
+pub fn npm_specs(lock: &str, importer: &str) -> Option<Specs> {
+    let doc = parse_json(lock)?;
+    match doc.get("lockfileVersion")? {
+        Json::Num(v) if v == "2" || v == "3" => {}
+        _ => return None,
+    }
+    sections_of(doc.get("packages")?.get(importer)?)
+}
+
+/// Specs a pnpm lockfile (lockfileVersion `6.x` or `9.x`) records for
+/// `importer` (`.` or a relative path like `apps/web`): each
+/// `<section>: <name>: specifier: <spec>`. This is a line reader for pnpm's
+/// own layout, not YAML: anything else in the importer gives `None`.
+pub fn pnpm_specs(lock: &str, importer: &str) -> Option<Specs> {
+    let mut lines = lock.lines().map(|l| l.strip_suffix('\r').unwrap_or(l));
+    // `lockfileVersion:` is a top-level line, checked before anything else.
+    let version = lines
+        .clone()
+        .find_map(|l| l.strip_prefix("lockfileVersion:"))?;
+    let version = unquote(version.trim())?;
+    if !(version.starts_with("6.") || version.starts_with("9.")) {
+        return None;
+    }
+    lines.find(|l| l.trim_end() == "importers:")?;
+
+    let mut found = false;
+    let mut specs = Specs::new();
+    let mut section: Option<&'static str> = None;
+    let mut name: Option<String> = None;
+    let mut spec_seen = false;
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            break; // the next top-level key ends `importers:`
+        }
+        if indent == 2 {
+            if found {
+                break; // the next importer ends ours
+            }
+            let (key, rest) = split_key(&line[2..])?;
+            if key == importer {
+                found = true;
+                // An importer with nothing to record is written `key: {}`.
+                if !(rest.is_empty() || rest == "{}") {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if !found {
+            continue;
+        }
+        // Inside our importer: every line must be one we understand.
+        if line.contains('\t') || line.trim_start().starts_with('#') {
+            return None;
+        }
+        let (key, rest) = split_key(&line[indent..])?;
+        match indent {
+            4 => {
+                finish_name(&mut name, &mut spec_seen)?;
+                let known = SECTIONS
+                    .iter()
+                    .find(|s| **s == key && **s != "peerDependencies");
+                section = Some(known.copied()?);
+                if !rest.is_empty() {
+                    return None; // flow style or an inline value
+                }
+            }
+            6 => {
+                finish_name(&mut name, &mut spec_seen)?;
+                section?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                name = Some(key);
+            }
+            8 => {
+                name.as_ref()?;
+                match key.as_str() {
+                    "specifier" => {
+                        if spec_seen {
+                            return None;
+                        }
+                        spec_seen = true;
+                        let spec = unquote(rest)?;
+                        let deps = specs.entry(section?).or_default();
+                        if deps.insert(name.clone()?, spec).is_some() {
+                            return None; // the same name twice
+                        }
+                    }
+                    "version" => {
+                        unquote(rest)?;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    finish_name(&mut name, &mut spec_seen)?;
+    found.then_some(specs)
+}
+
+/// Close the dependency being read: it must have had a specifier.
+fn finish_name(name: &mut Option<String>, spec_seen: &mut bool) -> Option<()> {
+    if name.take().is_some() && !*spec_seen {
+        return None;
+    }
+    *spec_seen = false;
+    Some(())
+}
+
+/// Split `key: rest` where the key is bare, `'single'` or `"double"` quoted.
+/// `None` when the line is not that shape or uses escapes this reader does not
+/// handle. The rest is trimmed.
+fn split_key(line: &str) -> Option<(String, &str)> {
+    let (key, after) = match line.chars().next()? {
+        q @ ('\'' | '"') => {
+            let body = &line[1..];
+            let end = body.find(q)?;
+            let key = &body[..end];
+            if key.contains('\\') || body[end + 1..].starts_with(q) {
+                return None; // an escape sequence
+            }
+            (key.to_string(), &body[end + 1..])
+        }
+        _ => {
+            let end = line.find(':')?;
+            let key = &line[..end];
+            if key.is_empty() || key.contains([' ', '#', '{', '[', '&', '*', '|', '>', '!']) {
+                return None;
+            }
+            (key.to_string(), &line[end..])
+        }
+    };
+    let rest = after.strip_prefix(':')?;
+    // After the colon comes nothing, or a space and then the value.
+    if !(rest.is_empty() || rest.starts_with(' ')) {
+        return None;
+    }
+    Some((key, rest.trim()))
+}
+
+/// A YAML scalar as pnpm writes it: bare or in one layer of matching quotes.
+/// `None` for flow collections, block scalars, anchors, aliases, tags,
+/// comments and escapes.
+fn unquote(v: &str) -> Option<String> {
+    let v = v.trim();
+    let first = v.chars().next()?;
+    match first {
+        '\'' | '"' => {
+            let inner = v.strip_prefix(first)?.strip_suffix(first)?;
+            // The quote char inside means an escape or a different string.
+            if inner.contains(first) || inner.contains('\\') {
+                return None;
+            }
+            Some(inner.to_string())
+        }
+        '{' | '[' | '|' | '>' | '&' | '*' | '!' | '#' | '%' | '@' | '`' => None,
+        _ => (!v.contains(" #")).then(|| v.to_string()),
+    }
+}
+
+/// Does the lockfile at `lock_path` record the same dependency specs as the
+/// manifest, for the project at `importer` (its path relative to the
+/// lockfile's dir, `""` or `"."` for the lockfile's own dir)? Only npm and
+/// pnpm lockfiles are understood; anything else, and anything unparsable, is
+/// `false`.
+pub fn lock_matches(
+    lock_path: &Path,
+    lock_text: &str,
+    importer: &str,
+    manifest_text: &str,
+) -> bool {
+    let root = importer.is_empty() || importer == ".";
+    let name = lock_path.file_name().and_then(|n| n.to_str());
+    let (lock, is_pnpm) = match name {
+        Some("package-lock.json" | "npm-shrinkwrap.json") => (
+            npm_specs(lock_text, if root { "" } else { importer }),
+            false,
+        ),
+        Some("pnpm-lock.yaml") => (
+            pnpm_specs(lock_text, if root { "." } else { importer }),
+            true,
+        ),
+        _ => return false,
+    };
+    let (Some(lock), Some(manifest)) = (lock, manifest_specs(manifest_text)) else {
+        return false;
+    };
+    // pnpm does not list peer dependencies per importer, so it cannot vouch.
+    if is_pnpm && manifest.contains_key("peerDependencies") {
+        return false;
+    }
+    lock == manifest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +631,494 @@ mod tests {
         assert!(parse_json(r#"{"a":{"b":1},"c":{"b":2}}"#).is_some());
         // Keys that differ only by escape are the same key.
         assert_eq!(parse_json(r#"{"a":1,"a":2}"#), None);
+    }
+
+    // Trimmed copies of what npm 11.19 and pnpm 12.16 wrote (offline `file:`
+    // and workspace deps), the shapes `lock_matches` must read.
+
+    const NPM_SINGLE: &str = r#"{
+  "name": "single",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "single",
+      "version": "1.0.0",
+      "dependencies": {
+        "@s/x": "file:../libs/sx",
+        "a": "file:../libs/a"
+      },
+      "devDependencies": {
+        "b": "file:../libs/b"
+      },
+      "optionalDependencies": {
+        "c": "file:../libs/c"
+      }
+    },
+    "../libs/a": { "version": "1.0.0" },
+    "node_modules/a": { "resolved": "../libs/a", "link": true }
+  }
+}
+"#;
+
+    const SINGLE_JSON: &str = r#"{
+  "name": "single",
+  "version": "1.0.1",
+  "dependencies": { "a": "file:../libs/a", "@s/x": "file:../libs/sx" },
+  "devDependencies": { "b": "file:../libs/b" },
+  "optionalDependencies": { "c": "file:../libs/c" }
+}"#;
+
+    const NPM_WS: &str = r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root",
+      "version": "1.0.0",
+      "workspaces": ["apps/*", "packages/*"]
+    },
+    "apps/api": {
+      "version": "1.0.0",
+      "dependencies": { "a": "file:../../libs/a" }
+    },
+    "apps/web": {
+      "version": "1.0.0",
+      "dependencies": { "@s/x": "^1.0.0" },
+      "devDependencies": { "b": "file:../../libs/b" }
+    },
+    "packages/sx": { "name": "@s/x", "version": "1.2.0" }
+  }
+}"#;
+
+    const WEB_JSON: &str = r#"{
+  "name": "web",
+  "version": "1.0.1",
+  "dependencies": { "@s/x": "^1.0.0" },
+  "devDependencies": { "b": "file:../../libs/b" }
+}"#;
+
+    const PNPM_SINGLE: &str = "lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@s/x':
+        specifier: file:../libs/sx
+        version: file:../libs/sx
+      a:
+        specifier: file:../libs/a
+        version: file:../libs/a
+    devDependencies:
+      b:
+        specifier: file:../libs/b
+        version: file:../libs/b
+    optionalDependencies:
+      c:
+        specifier: file:../libs/c
+        version: file:../libs/c
+
+packages:
+
+  '@s/x@file:../libs/sx':
+    resolution: {directory: ../libs/sx, type: directory}
+";
+
+    const PNPM_WS: &str = "lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/api:
+    dependencies:
+      a:
+        specifier: file:../../libs/a
+        version: file:libs/a
+
+  apps/web:
+    dependencies:
+      '@s/x':
+        specifier: ^1.0.0
+        version: link:../../packages/sx
+    devDependencies:
+      b:
+        specifier: file:../../libs/b
+        version: file:libs/b
+
+  packages/sx: {}
+
+packages:
+
+  a@file:libs/a:
+    resolution: {directory: libs/a, type: directory}
+";
+
+    fn npm(lock: &str, importer: &str, manifest: &str) -> bool {
+        lock_matches(Path::new("/p/package-lock.json"), lock, importer, manifest)
+    }
+
+    fn pnpm(lock: &str, importer: &str, manifest: &str) -> bool {
+        lock_matches(Path::new("/p/pnpm-lock.yaml"), lock, importer, manifest)
+    }
+
+    fn specs(pairs: &[(&'static str, &[(&str, &str)])]) -> Specs {
+        pairs
+            .iter()
+            .map(|(s, deps)| {
+                let deps = deps.iter().map(|(n, v)| (n.to_string(), v.to_string()));
+                (*s, deps.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_what_the_tools_wrote() {
+        let single = specs(&[
+            (
+                "dependencies",
+                &[("@s/x", "file:../libs/sx"), ("a", "file:../libs/a")],
+            ),
+            ("devDependencies", &[("b", "file:../libs/b")]),
+            ("optionalDependencies", &[("c", "file:../libs/c")]),
+        ]);
+        assert_eq!(manifest_specs(SINGLE_JSON), Some(single.clone()));
+        assert_eq!(npm_specs(NPM_SINGLE, ""), Some(single.clone()));
+        assert_eq!(pnpm_specs(PNPM_SINGLE, "."), Some(single));
+        let web = specs(&[
+            ("dependencies", &[("@s/x", "^1.0.0")]),
+            ("devDependencies", &[("b", "file:../../libs/b")]),
+        ]);
+        assert_eq!(npm_specs(NPM_WS, "apps/web"), Some(web.clone()));
+        assert_eq!(pnpm_specs(PNPM_WS, "apps/web"), Some(web));
+        let api = specs(&[("dependencies", &[("a", "file:../../libs/a")])]);
+        assert_eq!(npm_specs(NPM_WS, "apps/api"), Some(api.clone()));
+        assert_eq!(pnpm_specs(PNPM_WS, "apps/api"), Some(api));
+        // An importer with nothing to record: `.: {}` in pnpm.
+        assert_eq!(pnpm_specs(PNPM_WS, "."), Some(Specs::new()));
+        assert_eq!(pnpm_specs(PNPM_WS, "packages/sx"), Some(Specs::new()));
+    }
+
+    #[test]
+    fn a_version_bump_alone_matches() {
+        assert!(npm(NPM_SINGLE, "", SINGLE_JSON));
+        assert!(pnpm(PNPM_SINGLE, ".", SINGLE_JSON));
+        assert!(pnpm(PNPM_SINGLE, "", SINGLE_JSON));
+        // A workspace member against the shared lockfile.
+        assert!(npm(NPM_WS, "apps/web", WEB_JSON));
+        assert!(pnpm(PNPM_WS, "apps/web", WEB_JSON));
+        // The pnpm workspace root has no dependencies of its own.
+        assert!(pnpm(PNPM_WS, ".", r#"{"name":"root","version":"2.0.0"}"#));
+    }
+
+    fn change(from: &str, to: &str) -> String {
+        assert!(SINGLE_JSON.contains(from), "{from}");
+        SINGLE_JSON.replace(from, to)
+    }
+
+    #[test]
+    fn a_dependency_change_does_not_match() {
+        let cases = [
+            // range changed, in each section
+            change(r#""a": "file:../libs/a""#, r#""a": "file:../libs/a2""#),
+            change(r#""b": "file:../libs/b""#, r#""b": "^1.0.0""#),
+            change(r#""c": "file:../libs/c""#, r#""c": "file:../libs/c2""#),
+            // added, in each section
+            change(
+                r#""a": "file:../libs/a""#,
+                r#""a": "file:../libs/a", "z": "^1""#,
+            ),
+            change(
+                r#""b": "file:../libs/b""#,
+                r#""b": "file:../libs/b", "z": "^1""#,
+            ),
+            change(
+                r#""c": "file:../libs/c""#,
+                r#""c": "file:../libs/c", "z": "^1""#,
+            ),
+            // removed, in each section
+            change(r#""a": "file:../libs/a", "#, ""),
+            change(r#""devDependencies": { "b": "file:../libs/b" },"#, ""),
+            change(
+                ",\n  \"optionalDependencies\": { \"c\": \"file:../libs/c\" }",
+                "",
+            ),
+            // renamed
+            change(r#""a": "file:../libs/a""#, r#""a2": "file:../libs/a""#),
+        ];
+        for m in &cases {
+            assert!(!npm(NPM_SINGLE, "", m), "npm: {m}");
+            assert!(!pnpm(PNPM_SINGLE, ".", m), "pnpm: {m}");
+        }
+        // A whole new section.
+        let m = change(
+            r#""devDependencies""#,
+            r#""peerDependencies": {"p":"1"}, "devDependencies""#,
+        );
+        assert!(!npm(NPM_SINGLE, "", &m));
+        // The lockfile of another project does not vouch.
+        assert!(!npm(NPM_WS, "apps/api", WEB_JSON));
+        assert!(!pnpm(PNPM_WS, "apps/api", WEB_JSON));
+        assert!(!npm(NPM_WS, "apps/nope", WEB_JSON));
+        assert!(!pnpm(PNPM_WS, "apps/nope", WEB_JSON));
+    }
+
+    #[test]
+    fn an_empty_section_equals_an_absent_one() {
+        // Manifest side: an empty section, none in the lockfile.
+        let m = change(
+            r#""devDependencies": { "b": "file:../libs/b" },"#,
+            r#""devDependencies": { "b": "file:../libs/b" }, "peerDependencies": {},"#,
+        );
+        assert!(npm(NPM_SINGLE, "", &m));
+        assert!(pnpm(PNPM_SINGLE, ".", &m));
+        // Lockfile side: an empty section, none in the manifest.
+        let lock = NPM_SINGLE.replace(
+            r#""optionalDependencies": {"#,
+            r#""peerDependencies": {}, "optionalDependencies": {"#,
+        );
+        assert_ne!(lock, NPM_SINGLE);
+        assert!(npm(&lock, "", SINGLE_JSON));
+        // pnpm can write a section with no names.
+        let lock = PNPM_WS.replace(
+            "  apps/api:\n    dependencies:",
+            "  apps/api:\n    optionalDependencies:\n    dependencies:",
+        );
+        assert!(pnpm(
+            &lock,
+            "apps/api",
+            r#"{"dependencies":{"a":"file:../../libs/a"}}"#
+        ));
+        // A manifest whose only sections are empty matches an empty importer.
+        assert!(pnpm(
+            PNPM_WS,
+            ".",
+            r#"{"dependencies":{},"devDependencies":{}}"#
+        ));
+    }
+
+    #[test]
+    fn manifests_this_check_cannot_vouch_for_do_not_match() {
+        for key in [
+            r#""overrides": {"x": "1"}"#,
+            r#""resolutions": {"x": "1"}"#,
+            r#""pnpm": {"overrides": {}}"#,
+            r#""workspaces": ["apps/*"]"#,
+            r#""bundleDependencies": ["a"]"#,
+            r#""bundledDependencies": ["a"]"#,
+        ] {
+            let m = change(
+                r#""name": "single","#,
+                &format!(r#""name": "single", {key},"#),
+            );
+            assert_eq!(manifest_specs(&m), None, "{key}");
+            assert!(!npm(NPM_SINGLE, "", &m), "{key}");
+            assert!(!pnpm(PNPM_SINGLE, ".", &m), "{key}");
+        }
+        // A section that is not an object of strings.
+        for bad in [
+            r#"{"dependencies": []}"#,
+            r#"{"dependencies": {"a": 1}}"#,
+            r#"{"dependencies": "a"}"#,
+            "[]",
+            "not json",
+            r#"{"dependencies": {"a": "1", "a": "2"}}"#,
+        ] {
+            assert_eq!(manifest_specs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn npm_lockfile_versions_and_shapes() {
+        let v1 = NPM_SINGLE.replace(r#""lockfileVersion": 3"#, r#""lockfileVersion": 1"#);
+        assert!(!npm(&v1, "", SINGLE_JSON));
+        let v2 = NPM_SINGLE.replace(r#""lockfileVersion": 3"#, r#""lockfileVersion": 2"#);
+        assert!(npm(&v2, "", SINGLE_JSON));
+        let none = NPM_SINGLE.replace(r#""lockfileVersion": 3,"#, "");
+        assert!(!npm(&none, "", SINGLE_JSON));
+        let v4 = NPM_SINGLE.replace(r#""lockfileVersion": 3"#, r#""lockfileVersion": 4"#);
+        assert!(!npm(&v4, "", SINGLE_JSON));
+        // No `packages` map (a v1 shape), a broken file, a duplicate key.
+        assert!(!npm(r#"{"lockfileVersion": 3}"#, "", SINGLE_JSON));
+        assert!(!npm(&NPM_SINGLE[..200], "", SINGLE_JSON));
+        let dup = NPM_SINGLE.replace(r#""requires": true,"#, r#""requires": true, "name": "x","#);
+        assert!(!npm(&dup, "", SINGLE_JSON));
+        // npm-shrinkwrap.json is the same format.
+        let shrink = Path::new("/p/npm-shrinkwrap.json");
+        assert!(lock_matches(shrink, NPM_SINGLE, "", SINGLE_JSON));
+    }
+
+    #[test]
+    fn pnpm_layouts_it_does_not_know_do_not_match() {
+        let ok = |lock: &str| pnpm(lock, ".", SINGLE_JSON);
+        assert!(ok(PNPM_SINGLE));
+        // Versions.
+        let v6 = PNPM_SINGLE.replace("'9.0'", "'6.0'");
+        assert!(ok(&v6));
+        assert!(ok(&PNPM_SINGLE.replace("'9.0'", "9.0")));
+        assert!(ok(&PNPM_SINGLE.replace("'9.0'", "\"9.0\"")));
+        for v in ["'5.4'", "'7.0'", "'10.0'", "9", "''"] {
+            assert!(!ok(&PNPM_SINGLE.replace("'9.0'", v)), "{v}");
+        }
+        assert!(!ok(&PNPM_SINGLE.replace("lockfileVersion: '9.0'\n", "")));
+        // v5 wrote a `specifiers:` map next to `dependencies:`.
+        let v5 = PNPM_SINGLE.replace(
+            "    dependencies:",
+            "    specifiers:\n      a: file:../libs/a\n    dependencies:",
+        );
+        assert!(!ok(&v5));
+        // An unexpected indent anywhere in the importer.
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "        specifier: file:../libs/a",
+            "         specifier: file:../libs/a"
+        )));
+        assert!(!ok(&PNPM_SINGLE.replace("      a:\n", "     a:\n")));
+        assert!(!ok(
+            &PNPM_SINGLE.replace("    devDependencies:", "   devDependencies:")
+        ));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "        version: file:../libs/b",
+            "          version: file:../libs/b"
+        )));
+        // Tabs, flow style, block scalars, anchors and aliases, comments.
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "        version: file:../libs/b",
+            "        version:\tfile:../libs/b"
+        )));
+        assert!(!ok(
+            &PNPM_SINGLE.replace("specifier: file:../libs/b", "specifier: {x: 1}")
+        ));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: [file:../libs/b]"
+        )));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: |\n          file:../libs/b"
+        )));
+        assert!(!ok(
+            &PNPM_SINGLE.replace("specifier: file:../libs/b", "specifier: >")
+        ));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: &x file:../libs/b"
+        )));
+        assert!(!ok(
+            &PNPM_SINGLE.replace("specifier: file:../libs/b", "specifier: *x")
+        ));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: file:../libs/b # note"
+        )));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "    devDependencies:",
+            "    # note\n    devDependencies:"
+        )));
+        assert!(!ok(
+            &PNPM_SINGLE.replace("    devDependencies:", "    devDependencies: {}")
+        ));
+        // Keys this reader does not know inside the importer.
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "    devDependencies:",
+            "    dependenciesMeta:\n      b:\n        injected: true\n    devDependencies:"
+        )));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "        version: file:../libs/b",
+            "        version: file:../libs/b\n        extra: 1"
+        )));
+        // A dependency with no specifier, or two.
+        assert!(!ok(
+            &PNPM_SINGLE.replace("        specifier: file:../libs/b\n", "")
+        ));
+        let twice = PNPM_SINGLE.replace(
+            "        specifier: file:../libs/b\n",
+            "        specifier: file:../libs/b\n        specifier: file:../libs/b\n",
+        );
+        assert!(!ok(&twice));
+        // The same name twice in one section.
+        let dup = PNPM_SINGLE.replace("      a:\n        specifier: file:../libs/a\n        version: file:../libs/a\n", "      a:\n        specifier: file:../libs/a\n        version: file:../libs/a\n      a:\n        specifier: file:../libs/a\n        version: file:../libs/a\n");
+        assert!(!ok(&dup));
+        // Windows line endings are the same layout.
+        assert!(ok(&PNPM_SINGLE.replace('\n', "\r\n")));
+        // Quote styles.
+        assert!(ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: 'file:../libs/b'"
+        )));
+        assert!(ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: \"file:../libs/b\""
+        )));
+        assert!(ok(&PNPM_SINGLE.replace("'@s/x':", "\"@s/x\":")));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: 'file:../libs/b\""
+        )));
+        assert!(!ok(&PNPM_SINGLE.replace(
+            "specifier: file:../libs/b",
+            "specifier: 'file:''../libs/b'"
+        )));
+        assert!(!ok(&PNPM_SINGLE.replace("'@s/x':", "'@s/x'x:")));
+        // The importer is looked up by its exact key.
+        assert_eq!(pnpm_specs(PNPM_SINGLE, "nope"), None);
+        assert_eq!(pnpm_specs("lockfileVersion: '9.0'\n", "."), None);
+        let quoted = PNPM_WS.replace("  apps/web:", "  'apps/web':");
+        assert!(pnpm(&quoted, "apps/web", WEB_JSON));
+        let quoted = PNPM_WS.replace("  apps/web:", "  \"apps/web\":");
+        assert!(pnpm(&quoted, "apps/web", WEB_JSON));
+        // The importer ends at the next top-level key.
+        assert_eq!(pnpm_specs(PNPM_WS, "packages/sx"), Some(Specs::new()));
+    }
+
+    #[test]
+    fn pnpm_peer_dependencies_are_never_vouched_for() {
+        let m = SINGLE_JSON.replace(
+            r#""name": "single","#,
+            r#""name": "single", "peerDependencies": {"react": "^18"},"#,
+        );
+        assert!(!pnpm(PNPM_SINGLE, ".", &m));
+        // With peers listed in the lockfile's own section it still fails.
+        let lock = PNPM_SINGLE.replace(
+            "    optionalDependencies:",
+            "    peerDependencies:\n      react:\n        specifier: ^18\n        version: 18.0.0\n    optionalDependencies:",
+        );
+        assert!(!pnpm(&lock, ".", &m));
+        // npm records them, so npm can compare.
+        let lock = NPM_SINGLE.replace(
+            r#""optionalDependencies": {"#,
+            r#""peerDependencies": {"react": "^18"}, "optionalDependencies": {"#,
+        );
+        assert!(npm(&lock, "", &m));
+    }
+
+    #[test]
+    fn other_lockfile_names_never_match() {
+        for name in [
+            "bun.lock",
+            "bun.lockb",
+            "yarn.lock",
+            "composer.lock",
+            "uv.lock",
+            "",
+        ] {
+            let p = Path::new("/p").join(name);
+            assert!(!lock_matches(&p, NPM_SINGLE, "", SINGLE_JSON), "{name}");
+            assert!(!lock_matches(&p, PNPM_SINGLE, ".", SINGLE_JSON), "{name}");
+        }
+        // A lockfile's format is told by its name: npm text under a pnpm name.
+        assert!(!pnpm(NPM_SINGLE, ".", SINGLE_JSON));
+        assert!(!npm(PNPM_SINGLE, "", SINGLE_JSON));
     }
 }

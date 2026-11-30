@@ -424,7 +424,14 @@ fn pycache_reason(project: &Path, parts: &[PathBuf]) -> Option<String> {
         if !only_pyc {
             return Some("holds files other than .pyc, a run would not recreate them".to_string());
         }
-        safety(Category::Python, PYCACHE, project, part)
+        // Ask git from the part's own dir: a repo nested in the project can
+        // track a `.pyc` that the project's own repo knows nothing about.
+        safety(
+            Category::Python,
+            PYCACHE,
+            part.parent().unwrap_or(project),
+            part,
+        )
     })
 }
 
@@ -2224,6 +2231,31 @@ mod tests {
         let row = pycache_row(&found, &root).unwrap();
         assert!(row.blocked.as_deref().unwrap().contains("tracked by git"));
         assert!(!still_deletable(&row));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pyc_tracked_by_a_nested_repo_locks() {
+        let root = tmp("pycachenested");
+        layout(
+            &root,
+            &["pyproject.toml", "libs/foo/__pycache__/foo.cpython-312.pyc"],
+        );
+        let foo = root.join("libs/foo");
+        git_init(&foo);
+        let part = foo.join("__pycache__");
+        assert!(pycache_reason(&root, std::slice::from_ref(&part)).is_none());
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&foo)
+            .args(["add", "-f", "__pycache__/foo.cpython-312.pyc"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git add");
+        // The project itself is not a repo, so only the nested one knows.
+        let why = pycache_reason(&root, std::slice::from_ref(&part));
+        assert!(why.unwrap().contains("tracked by git"));
         fs::remove_dir_all(root).unwrap();
     }
 

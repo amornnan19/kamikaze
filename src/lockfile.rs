@@ -3,7 +3,7 @@
 //! every reader here is bounded and answers `None` on anything it does not
 //! fully understand: the caller treats that as "cannot vouch", never as a match.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 /// A parsed JSON value. Numbers stay as their source text; nothing here needs
@@ -444,6 +444,9 @@ pub struct PnpmResolution {
     catalogs: BTreeMap<String, BTreeMap<String, String>>,
     /// override key -> value.
     overrides: BTreeMap<String, String>,
+    /// (catalog, package) pairs the lockfile's importers resolve through a
+    /// `catalog:` specifier. Only read from a lockfile.
+    catalog_refs: BTreeSet<(String, String)>,
 }
 
 /// Top-level `pnpm-workspace.yaml` keys whose effect is fully recorded in the
@@ -482,6 +485,8 @@ pub fn pnpm_lock_resolution(lock: &str) -> Option<PnpmResolution> {
     let mut catalog: Option<String> = None;
     let mut dep: Option<String> = None;
     let mut spec_seen = false;
+    // The dependency being read inside `importers:`.
+    let mut imp_dep: Option<String> = None;
     for line in lines {
         if line.trim().is_empty() {
             continue;
@@ -493,6 +498,12 @@ pub fn pnpm_lock_resolution(lock: &str) -> Option<PnpmResolution> {
             }
             let (key, rest) = split_key(line)?;
             match key.as_str() {
+                "importers" => {
+                    if !rest.is_empty() {
+                        return None;
+                    }
+                    section = "importers";
+                }
                 "catalogs" | "overrides" => {
                     // `{}` is an empty map; anything else inline is unknown.
                     if !(rest.is_empty() || rest == "{}") {
@@ -519,6 +530,23 @@ pub fn pnpm_lock_resolution(lock: &str) -> Option<PnpmResolution> {
         }
         let (key, rest) = split_key(&line[indent..])?;
         match (section, indent) {
+            // Importer keys and their section keys: only the specifiers matter.
+            ("importers", 2 | 4) => imp_dep = None,
+            ("importers", 6) => {
+                if !rest.is_empty() {
+                    return None;
+                }
+                imp_dep = Some(key);
+            }
+            ("importers", 8) => {
+                if key == "specifier" {
+                    let spec = unquote(rest)?;
+                    if let Some(cat) = spec.strip_prefix("catalog:") {
+                        let cat = if cat.is_empty() { "default" } else { cat };
+                        out.catalog_refs.insert((cat.to_string(), imp_dep.clone()?));
+                    }
+                }
+            }
             ("overrides", 2) => {
                 let value = unquote(rest)?;
                 if out.overrides.insert(key, value).is_some() {
@@ -667,7 +695,15 @@ pub fn pnpm_yaml_agrees(lock: &str, yaml: &str) -> bool {
     else {
         return false;
     };
+    let recorded = |cat: &str, name: &str| lock.catalogs.get(cat).and_then(|c| c.get(name));
     lock.overrides == yaml.overrides
+        // Every catalog entry an importer uses must be recorded, so a lockfile
+        // with a missing `catalogs:` section cannot agree by having nothing.
+        && lock.catalog_refs.iter().all(|(cat, name)| {
+            recorded(cat, name).is_some_and(|spec| {
+                yaml.catalogs.get(cat).and_then(|c| c.get(name)) == Some(spec)
+            })
+        })
         && lock.catalogs.iter().all(|(cat, entries)| {
             entries
                 .iter()
@@ -736,8 +772,45 @@ pub(crate) fn unquote(v: &str) -> Option<String> {
             Some(inner.to_string())
         }
         '{' | '[' | '|' | '>' | '&' | '*' | '!' | '#' | '%' | '@' | '`' => None,
-        _ => (!v.contains(" #")).then(|| v.to_string()),
+        _ => (!v.contains(" #") && !yaml_coerces(v)).then(|| v.to_string()),
     }
+}
+
+/// Would YAML read this bare scalar as something other than the same string
+/// (null, a boolean, a number)? `1.10` is the float 1.1 to YAML, so a bare
+/// `1.10` and a quoted `'1.10'` must not compare equal. pnpm quotes such
+/// values, so refusing them only affects hand-edited files, which then stay
+/// locked. YAML 1.1 booleans (`yes`, `on`, ...) count too, to be safe.
+fn yaml_coerces(v: &str) -> bool {
+    let lower = v.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "~" | "null"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "y"
+            | "n"
+            | ".inf"
+            | "+.inf"
+            | "-.inf"
+            | ".nan"
+    ) {
+        return true;
+    }
+    let unsigned = lower.trim_start_matches(['+', '-']);
+    if ["0x", "0o", "0b"].iter().any(|p| unsigned.starts_with(p)) {
+        return true;
+    }
+    let digits: String = unsigned.chars().filter(|&c| c != '_').collect();
+    digits
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c == '.')
+        && digits.parse::<f64>().is_ok()
 }
 
 /// Does the lockfile at `lock_path` record the same dependency specs as the
@@ -1236,7 +1309,8 @@ packages:
         // Versions.
         let v6 = PNPM_SINGLE.replace("'9.0'", "'6.0'");
         assert!(ok(&v6));
-        assert!(ok(&PNPM_SINGLE.replace("'9.0'", "9.0")));
+        // A bare 9.0 is the number 9 to YAML; pnpm always quotes it.
+        assert!(!ok(&PNPM_SINGLE.replace("'9.0'", "9.0")));
         assert!(ok(&PNPM_SINGLE.replace("'9.0'", "\"9.0\"")));
         for v in ["'5.4'", "'7.0'", "'10.0'", "9", "''"] {
             assert!(!ok(&PNPM_SINGLE.replace("'9.0'", v)), "{v}");
@@ -1451,7 +1525,16 @@ packages:
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            catalog_refs: BTreeSet::new(),
         }
+    }
+
+    /// The (catalog, package) pairs, for asserting `catalog_refs`.
+    fn refs(pairs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        pairs
+            .iter()
+            .map(|(c, n)| (c.to_string(), n.to_string()))
+            .collect()
     }
 
     #[test]
@@ -1463,6 +1546,8 @@ packages:
             ],
             &[("@s/y", "file:../pkgs/s2"), ("z>x", "file:../pkgs/x1")],
         );
+        let mut want = want;
+        want.catalog_refs = pnpm_lock_resolution(WS_LOCK).unwrap().catalog_refs;
         assert_eq!(pnpm_lock_resolution(WS_LOCK), Some(want));
         // No sections at all: both empty.
         assert_eq!(pnpm_lock_resolution(PNPM_SINGLE), Some(res(&[], &[])));
@@ -1599,6 +1684,64 @@ packages:
         ] {
             assert_eq!(pnpm_workspace_resolution(yaml), None, "{yaml:?}");
         }
+    }
+
+    #[test]
+    fn yaml_scalars_that_are_not_strings_never_agree() {
+        for v in [
+            "1.10", "1", "0x1f", "+1.5", "1e3", "1_0", "true", "False", "yes", "on", "~", "null",
+            ".inf", ".NaN",
+        ] {
+            assert!(yaml_coerces(v), "{v}");
+            assert_eq!(unquote(v), None, "{v}");
+            assert_eq!(unquote(&format!("'{v}'")).as_deref(), Some(v), "{v}");
+        }
+        for v in [
+            "1.0.0",
+            "^1.10",
+            "file:../a",
+            "catalog:",
+            "9.x",
+            "v1.2",
+            "latest",
+            "infinity",
+        ] {
+            assert!(!yaml_coerces(v), "{v}");
+        }
+        // The lockfile records '1.10'; a bare 1.10 in the yaml is 1.1 to pnpm.
+        let lock = WS_LOCK.replace(
+            "      specifier: file:../pkgs/a1\n",
+            "      specifier: '1.10'\n",
+        );
+        assert_ne!(lock, WS_LOCK);
+        let quoted = WS_YAML.replace("a: file:../pkgs/a1", "a: '1.10'");
+        assert_ne!(quoted, WS_YAML);
+        assert!(pnpm_yaml_agrees(&lock, &quoted));
+        assert!(!pnpm_yaml_agrees(&lock, &quoted.replace("'1.10'", "1.10")));
+    }
+
+    #[test]
+    fn a_catalog_an_importer_uses_must_be_recorded() {
+        assert_eq!(
+            pnpm_lock_resolution(WS_LOCK).unwrap().catalog_refs,
+            refs(&[("default", "a")])
+        );
+        // The importer uses `catalog:` but the lockfile has no `catalogs:`.
+        let no_catalogs = WS_LOCK.replace(
+            "catalogs:\n  default:\n    a:\n      specifier: file:../pkgs/a1\n      \
+             version: file:../pkgs/a1\n  x:\n    b:\n      specifier: file:../pkgs/b1\n      \
+             version: file:../pkgs/b1\n\n",
+            "",
+        );
+        assert_ne!(no_catalogs, WS_LOCK);
+        assert!(!pnpm_yaml_agrees(&no_catalogs, WS_YAML));
+        // It uses catalog x, which records b but not a.
+        let named = WS_LOCK.replace("specifier: 'catalog:'", "specifier: 'catalog:x'");
+        assert_eq!(
+            pnpm_lock_resolution(&named).unwrap().catalog_refs,
+            refs(&[("x", "a")])
+        );
+        assert!(!pnpm_yaml_agrees(&named, WS_YAML));
     }
 
     #[test]

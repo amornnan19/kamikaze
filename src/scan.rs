@@ -340,7 +340,35 @@ pub fn still_deletable(f: &Found) -> bool {
         && shape_ok
         && f.path.is_dir()
         && !f.path.is_symlink()
-        && safety(f.category, f.kind, &f.project, &f.path).is_none()
+        && safety_all(f.category, f.kind, &f.project, &f.path).is_none()
+}
+
+/// Every (category, kind) of `project` whose artifact is `path`. A dir can be
+/// claimed twice, e.g. `vendor/` in a Laravel app that also has a `go.mod`.
+fn claimants(project: &Path, path: &Path) -> Vec<(Category, &'static str)> {
+    project_categories(project)
+        .into_iter()
+        .flat_map(|cat| {
+            artifacts(cat)
+                .iter()
+                .filter(move |(rel, kind)| {
+                    project.join(rel) == path && artifact_present(cat, kind, project, path)
+                })
+                .map(move |(_, kind)| (cat, *kind))
+        })
+        .collect()
+}
+
+/// `safety()` for the listed owner and every other category that claims the
+/// same dir: the row shows once, but each claimant's rules must pass.
+fn safety_all(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<String> {
+    std::iter::once((cat, kind))
+        .chain(
+            claimants(project, path)
+                .into_iter()
+                .filter(|&(c, k)| (c, k) != (cat, kind)),
+        )
+        .find_map(|(c, k)| safety(c, k, project, path))
 }
 
 const JS_LOCKS: [&str; 6] = [
@@ -691,7 +719,7 @@ fn push(
     let now = clock();
     let size = reclaimable_size(&path);
     let last_used = last_activity(&path);
-    let blocked = safety(category, kind, &project, &path);
+    let blocked = safety_all(category, kind, &project, &path);
     let recommend = if blocked.is_none() {
         recommendation(last_used, now)
     } else {
@@ -1826,6 +1854,47 @@ mod tests {
         let found = scan_all(std::slice::from_ref(&root), &all(), false);
         // Flutter comes before JVM in `Category::ALL`, so it owns the row.
         assert_eq!(rel(&found, &root), [("app/build".into(), "Flutter")]);
+        // Both claimants' rules pass, so it stays deletable.
+        assert!(still_deletable(&found[0]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_claimant_of_a_dir_must_allow_deleting_it() {
+        let root = tmp("claim");
+        // Laravel and Go both claim `vendor/`. Laravel is first and has its
+        // composer.lock, but Go has no go.sum: the row must lock.
+        layout(
+            &root,
+            &[
+                "shop/artisan",
+                "shop/composer.json",
+                "shop/composer.lock",
+                "shop/go.mod",
+                "shop/vendor/modules.txt",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let v = found
+            .iter()
+            .find(|f| f.path.ends_with("shop/vendor"))
+            .unwrap();
+        assert_eq!(v.category, Category::Laravel);
+        assert!(v.blocked.as_deref().unwrap().contains("no go.sum"));
+        assert!(!still_deletable(v));
+        // With go.sum both rules pass.
+        layout(&root, &["shop/go.sum"]);
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let v = found
+            .iter()
+            .find(|f| f.path.ends_with("shop/vendor"))
+            .unwrap();
+        assert!(v.blocked.is_none());
+        assert!(still_deletable(v));
+        // go.sum goes away between the scan and the delete: the re-check
+        // right before deleting must see Go's rule too.
+        fs::remove_file(root.join("shop/go.sum")).unwrap();
+        assert!(!still_deletable(v));
         fs::remove_dir_all(root).unwrap();
     }
 

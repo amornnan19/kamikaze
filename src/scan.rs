@@ -1002,8 +1002,11 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
             )),
         }
     }
-    let _ = patched;
-    patch_dir_inputs(&base.join("patches"), &mut out);
+    // pnpm's default patches dir only matters when something is patched: an
+    // unrelated `patches/` (a patch-package setup, say) is not an input.
+    if patched > 0 {
+        patch_dir_inputs(&base.join("patches"), &mut out);
+    }
     Inputs {
         list: out,
         never_settled,
@@ -3420,9 +3423,17 @@ mod tests {
             }
             node_why(&dir)
         };
-        // pnpm's default dir, even without any config naming it.
+        // pnpm's default dir, once something is patched.
         let dir = root.join("default");
         let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(
+            &dir,
+            "pnpm-workspace.yaml",
+            "patchedDependencies:\n  a: custom/z.patch\n",
+            t,
+            false,
+        );
+        input_at(&dir, "custom/z.patch", "x", t, false);
         input_at(&dir, "patches/a@1.patch", "x", t, false);
         assert!(node_why(&dir).is_none());
         input_at(&dir, "patches/sub/b.patch", "x", t, true);
@@ -3461,10 +3472,53 @@ mod tests {
         assert!(node_why(&dir).is_some());
         // A symlinked patches dir is not followed, and cannot be judged.
         let dir = root.join("linkdir");
-        fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(
+            &dir,
+            "pnpm-workspace.yaml",
+            "patchedDependencies:\n  a: custom/z.patch\n",
+            t,
+            false,
+        );
+        input_at(&dir, "custom/z.patch", "x", t, false);
         fs::create_dir_all(root.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), dir.join("patches")).unwrap();
         assert!(node_why(&dir).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_patches_dir_matters_only_when_something_is_patched() {
+        let root = tmp("patchesunused");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let dir = root.join("unrelated");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(&dir, "patches/a.patch", "x", t, true);
+        assert!(node_why(&dir).is_none());
+        // An empty `patchedDependencies` patches nothing either.
+        input_at(
+            &dir,
+            "pnpm-workspace.yaml",
+            "patchedDependencies: {}\n",
+            t,
+            false,
+        );
+        assert!(node_why(&dir).is_none());
+        // Naming one patch, in the workspace file or package.json, turns the
+        // whole dir on.
+        input_at(
+            &dir,
+            "pnpm-workspace.yaml",
+            "patchedDependencies:\n  a: custom/z.patch\n",
+            t,
+            false,
+        );
+        assert!(node_why(&dir).unwrap().contains("older than patches/"));
+        let json = r#"{"name":"app","version":"1.0.0","dependencies":{"left-pad":"^1.3.0"},"pnpm":{"patchedDependencies":{"a@1":"custom/z.patch"}}}"#;
+        let other = root.join("json");
+        let t = fresh_project(&other, "pnpm-lock.yaml", PNPM_LOCK, json);
+        input_at(&other, "patches/a.patch", "x", t, true);
+        assert!(node_why(&other).unwrap().contains("older than patches/"));
         fs::remove_dir_all(root).unwrap();
     }
 

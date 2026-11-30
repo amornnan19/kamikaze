@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -163,7 +163,7 @@ impl App {
             match delete_artifact(&f) {
                 Ok(()) => freed += f.size,
                 Err(e) => {
-                    errors.push(format!("{}: {e}", f.path.display()));
+                    errors.push(format!("{}: {e}", scan::show(&f.path)));
                     keep.push(f);
                 }
             }
@@ -224,6 +224,10 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
         };
         if key.kind != KeyEventKind::Press {
             continue;
+        }
+        // Raw mode swallows SIGINT, so handle Ctrl-C as a key everywhere.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(());
         }
         match app.mode {
             Mode::Pick => match key.code {
@@ -287,7 +291,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let roots = app
         .roots
         .iter()
-        .map(|r| r.display().to_string())
+        .map(|r| scan::show(r))
         .collect::<Vec<_>>()
         .join(", ");
     let mut head = vec![Line::from(vec![
@@ -432,7 +436,7 @@ fn draw_table(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
                 Cell::from(it.category.label()),
                 Cell::from(it.kind),
                 Cell::from(scan::age(it.last_used)),
-                Cell::from(app.relative(&it.project).display().to_string()),
+                Cell::from(scan::show(app.relative(&it.project))),
                 Cell::from(note),
             ]);
             if locked {

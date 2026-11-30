@@ -150,12 +150,19 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
 }
 
 /// Names never descended into while looking for projects.
-fn is_artifact_name(name: &str) -> bool {
-    matches!(
-        name,
-        "node_modules" | ".next" | "vendor" | ".git" | ".Trash" | "dist" | "storage"
-    )
+fn always_skip(name: &str) -> bool {
+    matches!(name, "node_modules" | ".next" | ".git" | ".Trash")
 }
+
+/// Names skipped only inside a JS/PHP project, where they are artifacts.
+/// Elsewhere a dir called `vendor` or `dist` may hold real projects.
+fn project_skip(name: &str) -> bool {
+    matches!(name, "vendor" | "dist" | "storage")
+}
+
+/// Artifacts touched this recently are probably in use by a running build
+/// or dev server, so deleting them now could break it.
+pub const IN_USE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// Does `path` still look like an artifact that is safe to delete?
 pub fn still_deletable(f: &Found) -> bool {
@@ -166,11 +173,13 @@ pub fn still_deletable(f: &Found) -> bool {
                 && artifacts(cat)
                     .iter()
                     .any(|(rel, _)| f.project.join(rel) == f.path)
-                && f.path.is_dir()
-                && !f.path.is_symlink()
         }
     };
-    f.blocked.is_none() && shape_ok && safety(f.category, f.kind, &f.project).is_none()
+    f.blocked.is_none()
+        && shape_ok
+        && f.path.is_dir()
+        && !f.path.is_symlink()
+        && safety(f.category, f.kind, &f.project, &f.path).is_none()
 }
 
 const JS_LOCKS: [&str; 6] = [
@@ -182,11 +191,17 @@ const JS_LOCKS: [&str; 6] = [
     "bun.lockb",
 ];
 
-/// Look for any of `names` in `dir` and its ancestors, stopping at the
-/// repository root (a dir with `.git`) so a monorepo's root lockfile counts.
-fn find_up(dir: &Path, names: &[&str]) -> bool {
+/// Look for a lockfile in `dir` and its ancestors. A lockfile only counts
+/// next to its manifest (`package.json` / `composer.json`), so a monorepo's
+/// root lockfile counts but a stray one does not. The search stops at the
+/// repository root (a dir with `.git`) and never reaches `$HOME` or above.
+fn find_up(dir: &Path, manifest: &str, locks: &[&str]) -> bool {
+    let home = home();
     for d in dir.ancestors() {
-        if names.iter().any(|n| d.join(n).is_file()) {
+        if home.as_deref().is_some_and(|h| h.starts_with(d)) {
+            return false;
+        }
+        if d.join(manifest).is_file() && locks.iter().any(|n| d.join(n).is_file()) {
             return true;
         }
         if d.join(".git").exists() {
@@ -196,24 +211,54 @@ fn find_up(dir: &Path, names: &[&str]) -> bool {
     false
 }
 
+/// Does git track any file under `path`? Deleting tracked files would show
+/// up as changes and could lose uncommitted edits, so those are locked.
+fn git_tracks(project: &Path, path: &Path) -> bool {
+    let in_repo = project.ancestors().any(|d| d.join(".git").exists());
+    if !in_repo {
+        return false;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(project)
+        .args(["ls-files", "-z", "--"])
+        .arg(path)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+}
+
 /// Why deleting this artifact would not be a clean, lossless rebuild.
 /// `None` means it is safe: the next build/install recreates it exactly.
-pub fn safety(cat: Category, kind: &str, project: &Path) -> Option<String> {
-    match kind {
+pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<String> {
+    let reason = match kind {
         "target" if !project.join("Cargo.toml").is_file() => {
-            Some("no Cargo.toml, could not be rebuilt".into())
+            Some("no Cargo.toml, could not be rebuilt")
         }
-        "node_modules" if !find_up(project, &JS_LOCKS) => {
-            Some("no lockfile, reinstall may change versions".into())
+        "node_modules" if !find_up(project, "package.json", &JS_LOCKS) => {
+            Some("no lockfile, reinstall may change versions")
         }
-        "vendor" if !find_up(project, &["composer.lock"]) => {
-            Some("no composer.lock, reinstall may change versions".into())
+        "vendor" if !find_up(project, "composer.json", &["composer.lock"]) => {
+            Some("no composer.lock, reinstall may change versions")
         }
         "dist" if cat == Category::Nest && !project.join("src").is_dir() => {
-            Some("no src/ to rebuild dist from".into())
+            Some("no src/ to rebuild dist from")
         }
         _ => None,
+    };
+    if let Some(r) = reason {
+        return Some(r.into());
     }
+    let recent = last_activity(path)
+        .and_then(|t| clock().duration_since(t).ok())
+        .is_some_and(|age| age < IN_USE_WINDOW);
+    if recent {
+        return Some("changed in the last 10 min, may be in use".into());
+    }
+    if git_tracks(project, path) {
+        return Some("contains files tracked by git".into());
+    }
+    None
 }
 
 /// Latest mtime among a dir and its direct subdirs, a cheap "last used" proxy.
@@ -232,6 +277,15 @@ fn recommendation(last_used: Option<SystemTime>, now: SystemTime) -> Option<Stri
     (age >= STALE_AFTER).then(|| format!("unused for {} days", age.as_secs() / 86400))
 }
 
+/// Current time. Tests run an hour ahead so fresh fixtures are not "in use".
+fn clock() -> SystemTime {
+    if cfg!(test) {
+        SystemTime::now() + Duration::from_secs(3600)
+    } else {
+        SystemTime::now()
+    }
+}
+
 fn push(
     out: &mut Vec<Found>,
     seen: &mut Seen,
@@ -240,10 +294,10 @@ fn push(
     path: PathBuf,
     project: PathBuf,
 ) {
-    let now = SystemTime::now();
+    let now = clock();
     let size = dir_size(&path, seen);
     let last_used = last_activity(&path);
-    let blocked = safety(category, kind, &project);
+    let blocked = safety(category, kind, &project, &path);
     let recommend = if blocked.is_none() {
         recommendation(last_used, now)
     } else {
@@ -274,6 +328,7 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, seen: &
                 }
             }
         }
+        let is_project = project_category(&dir).is_some();
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             if !e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -288,7 +343,9 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, seen: &
                 continue; // never descend into a target dir
             }
             let name = e.file_name();
-            if name.to_str().is_some_and(is_artifact_name)
+            if name
+                .to_str()
+                .is_some_and(|n| always_skip(n) || (is_project && project_skip(n)))
                 || (name == "Library" && Some(&dir) == home.as_ref())
             {
                 continue;
@@ -300,6 +357,16 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, seen: &
 
 pub fn home() -> Option<PathBuf> {
     env::var_os("HOME").map(PathBuf::from)
+}
+
+/// A path made safe to print: control characters in file names (which a
+/// cloned repo could use to inject terminal escape codes) become `?`.
+pub fn show(p: &Path) -> String {
+    p.display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// Report global caches shared by all projects.
@@ -530,8 +597,72 @@ mod tests {
         assert!(blocked("shop/vendor").unwrap().contains("composer.lock"));
         assert!(blocked("api/dist").unwrap().contains("src/"));
         // The repo root bounds the search: a lockfile above it does not count.
-        assert!(!find_up(&root.join("nolock"), &["pnpm-lock.yaml"]));
+        assert!(!find_up(
+            &root.join("nolock"),
+            "package.json",
+            &["pnpm-lock.yaml"]
+        ));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stray_lockfile_without_manifest_does_not_count() {
+        let root = tmp("stray");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("app/node_modules")).unwrap();
+        fs::write(root.join("app/package.json"), "{}").unwrap();
+        // Lockfile above the project but with no package.json next to it.
+        fs::write(root.join("package-lock.json"), "{}").unwrap();
+        assert!(!find_up(&root.join("app"), "package.json", &JS_LOCKS));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_tracked_artifacts_are_locked() {
+        let root = tmp("git");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        fs::create_dir_all(root.join("shop/vendor/pkg")).unwrap();
+        fs::write(root.join("shop/vendor/pkg/a.php"), "<?php").unwrap();
+        fs::write(root.join("shop/artisan"), "").unwrap();
+        fs::write(root.join("shop/composer.json"), "{}").unwrap();
+        fs::write(root.join("shop/composer.lock"), "{}").unwrap();
+        let vendor = root.join("shop/vendor");
+        let shop = root.join("shop");
+        assert!(safety(Category::Laravel, "vendor", &shop, &vendor).is_none());
+        git(&["add", "-f", "shop/vendor/pkg/a.php"]);
+        let why = safety(Category::Laravel, "vendor", &shop, &vendor);
+        assert!(why.unwrap().contains("tracked by git"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_projects_inside_dirs_named_like_artifacts() {
+        let root = tmp("names");
+        // `dist` and `vendor` outside any project are ordinary folders.
+        fs::create_dir_all(root.join("dist/app/node_modules")).unwrap();
+        fs::write(root.join("dist/app/package.json"), "{}").unwrap();
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(
+            rel(&found, &root),
+            [("dist/app/node_modules".into(), "Node.js")]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn show_strips_control_chars() {
+        assert_eq!(show(Path::new("a\u{1b}[2Jb\n")), "a?[2Jb?");
     }
 
     #[test]

@@ -158,7 +158,7 @@ fn list(o: &Opts, roots: &[PathBuf]) {
             f.category.label(),
             f.kind,
             scan::age(f.last_used),
-            f.path.display()
+            scan::show(&f.path)
         );
     }
     println!("{}", "-".repeat(60));

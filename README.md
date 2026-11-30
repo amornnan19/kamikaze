@@ -33,6 +33,8 @@ Everything kamikaze lets you delete is something the next `cargo build`,
 - a folder inside a git repo that git cannot read (for example a worktree
   whose main checkout was moved or pruned, or a stray `.git` in a parent
   folder), since kamikaze cannot prove nothing in it is tracked
+- a folder with a git repo inside it (for example a package installed from
+  source), whose local commits a reinstall would not bring back
 
 A folder only counts as a Rust build output when it is a `target/` next to a
 `Cargo.toml`, or carries both markers cargo writes (`.rustc_info.json` and a

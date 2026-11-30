@@ -19,6 +19,7 @@ careful about what it lets you delete.
 | Flutter | `build/`, `.dart_tool/` (`ios/Pods` and Android build dirs show under Apple and JVM) |
 | JVM | `build/`, `.gradle/` (Gradle), `target/` (Maven) |
 | Apple | `Pods/` (CocoaPods), `.build/` (SwiftPM) |
+| .NET | `bin/`, `obj/` |
 
 ## Safe by default
 
@@ -90,7 +91,7 @@ kamikaze --list --global      # text report, including ~/.cargo, ~/.npm and comp
 
 Pick a category first, **All** is the default:
 
-![Category picker with All, Rust, Node.js, Next.js, NestJS, Laravel, Python, Go, Flutter, JVM and Apple](assets/picker.png)
+![Category picker with All, Rust, Node.js, Next.js, NestJS, Laravel, Python, Go, Flutter, JVM, Apple and .NET](assets/picker.png)
 
 | Key | Action |
 |---|---|

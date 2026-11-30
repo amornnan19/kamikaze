@@ -24,10 +24,11 @@ pub enum Category {
     Flutter,
     Jvm,
     Apple,
+    Dotnet,
 }
 
 impl Category {
-    pub const ALL: [Category; 10] = [
+    pub const ALL: [Category; 11] = [
         Category::Rust,
         Category::Node,
         Category::Next,
@@ -38,6 +39,7 @@ impl Category {
         Category::Flutter,
         Category::Jvm,
         Category::Apple,
+        Category::Dotnet,
     ];
 
     pub fn label(self) -> &'static str {
@@ -52,6 +54,7 @@ impl Category {
             Category::Flutter => "Flutter",
             Category::Jvm => "JVM",
             Category::Apple => "Apple",
+            Category::Dotnet => ".NET",
         }
     }
 
@@ -68,6 +71,7 @@ impl Category {
             Category::Flutter => "build/, .dart_tool/",
             Category::Jvm => "build/, .gradle/, target/ (Maven)",
             Category::Apple => "Pods/, .build/ (SwiftPM)",
+            Category::Dotnet => "bin/, obj/",
         }
     }
 
@@ -83,6 +87,7 @@ impl Category {
             "flutter" | "dart" => Some(Category::Flutter),
             "jvm" | "java" | "kotlin" | "gradle" | "maven" => Some(Category::Jvm),
             "apple" | "xcode" | "ios" | "swift" => Some(Category::Apple),
+            "dotnet" | ".net" | "net" | "csharp" | "fsharp" => Some(Category::Dotnet),
             _ => None,
         }
     }
@@ -201,7 +206,23 @@ pub fn project_categories(dir: &Path) -> Vec<Category> {
     if has(&["Podfile", "Package.swift"]) {
         cats.push(Category::Apple);
     }
+    if has_dotnet_project(dir) {
+        cats.push(Category::Dotnet);
+    }
     cats
+}
+
+/// Does `dir` hold a .NET project file? A `.sln` alone is not a project.
+fn has_dotnet_project(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let path = e.path();
+        path.extension()
+            .is_some_and(|x| matches!(x.to_str(), Some("csproj" | "fsproj" | "vbproj")))
+            && e.file_type().is_ok_and(|t| t.is_file())
+    })
 }
 
 /// Which JS/PHP ecosystem a project dir belongs to, if any.
@@ -263,6 +284,7 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
             ("target", "maven target"),
         ],
         Category::Apple => &[("Pods", "Pods"), (".build", "swiftpm")],
+        Category::Dotnet => &[("bin", "bin"), ("obj", "obj")],
     }
 }
 
@@ -479,6 +501,17 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             "Package.resolved",
             "no Package.resolved, swift build may change versions",
         ),
+        (Category::Dotnet, "obj")
+            if !project.join("packages.lock.json").is_file()
+                && find_up(
+                    project,
+                    "Directory.Packages.props",
+                    &["Directory.Packages.props"],
+                )
+                .is_none() =>
+        {
+            Some("no packages.lock.json, restore may change versions".to_string())
+        }
         (Category::Go, "go vendor") => lock_reason(
             project,
             "go.mod",
@@ -745,6 +778,7 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
         (Category::Go, "go mod", go_mod),
         (Category::Jvm, "gradle", h.join(".gradle/caches")),
         (Category::Jvm, "maven", h.join(".m2/repository")),
+        (Category::Dotnet, "nuget", h.join(".nuget/packages")),
         (
             Category::Apple,
             "DerivedData",
@@ -1565,6 +1599,68 @@ mod tests {
                 .unwrap()
                 .contains("Package.resolved older than Package.swift")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_dotnet_bin_and_obj() {
+        let root = tmp("dotnet");
+        layout(
+            &root,
+            &[
+                "web/Web.csproj",
+                "web/packages.lock.json",
+                "web/bin/Debug/Web.dll",
+                "web/obj/project.assets.json",
+                "fs/Lib.fsproj",
+                "fs/obj/x",
+                "vb/App.vbproj",
+                "vb/bin/x",
+                // A solution file alone is not a project.
+                "sln/All.sln",
+                "sln/bin/x",
+                // A dir named like a project file is not one.
+                "dir/Fake.csproj/x",
+                "dir/obj/x",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(
+            rel(&found, &root),
+            [
+                ("fs/obj".into(), ".NET"),
+                ("vb/bin".into(), ".NET"),
+                ("web/bin".into(), ".NET"),
+                ("web/obj".into(), ".NET"),
+            ]
+        );
+        // Only `web/obj` has packages.lock.json; the rest of `obj` is locked.
+        assert!(find(&found, "web/obj").blocked.is_none());
+        assert!(find(&found, "web/bin").blocked.is_none());
+        assert!(find(&found, "vb/bin").blocked.is_none());
+        assert!(find(&found, "fs/obj").blocked.is_some());
+        assert!(still_deletable(find(&found, "web/obj")));
+        assert!(!still_deletable(find(&found, "fs/obj")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dotnet_obj_needs_a_package_lock() {
+        let root = tmp("dnlock");
+        layout(&root, &["src/app/App.csproj", "src/app/obj/x"]);
+        let app = root.join("src/app");
+        let why = || safety(Category::Dotnet, "obj", &app, &app.join("obj"));
+        assert!(why().unwrap().contains("no packages.lock.json"));
+        // A props file in a sibling dir does not apply.
+        layout(&root, &["src/other/Directory.Packages.props"]);
+        assert!(why().is_some());
+        // Central package management in an ancestor does.
+        layout(&root, &["src/Directory.Packages.props"]);
+        assert!(why().is_none());
+        fs::remove_file(root.join("src/Directory.Packages.props")).unwrap();
+        assert!(why().is_some());
+        layout(&root, &["src/app/packages.lock.json"]);
+        assert!(why().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

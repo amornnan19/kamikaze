@@ -312,7 +312,29 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
         }
         GitState::NoRepo | GitState::Untracked => {}
     }
+    if contains_git(path) {
+        return Some("contains a git repo, its local commits would be lost".into());
+    }
     None
+}
+
+/// Is there a `.git` (dir, file or symlink) anywhere under `dir`? A repo
+/// inside an artifact (e.g. `composer install --prefer-source`) can hold
+/// local commits that no reinstall brings back. Symlinks are not followed.
+fn contains_git(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if e.file_name() == ".git" {
+                return true;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(e.path());
+            }
+        }
+    }
+    false
 }
 
 /// Latest mtime among a dir and its direct subdirs, a cheap "last used" proxy.
@@ -763,6 +785,34 @@ mod tests {
             .success();
         assert!(ok, "git init --bare");
         assert!(safety(Category::Node, "node_modules", &site, &nm).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_repo_inside_an_artifact_locks() {
+        let root = tmp("innergit");
+        git_init(&root);
+        let shop = root.join("shop");
+        let lib = shop.join("vendor/acme/lib");
+        fs::create_dir_all(&lib).unwrap();
+        for f in ["artisan", "composer.json", "composer.lock"] {
+            fs::write(shop.join(f), "{}").unwrap();
+        }
+        let vendor = shop.join("vendor");
+        let check = || safety(Category::Laravel, "vendor", &shop, &vendor);
+        assert!(check().is_none());
+        fs::create_dir(lib.join(".git")).unwrap();
+        assert!(check().unwrap().contains("contains a git repo"));
+        // A worktree or submodule has a `.git` file instead of a dir.
+        fs::remove_dir(lib.join(".git")).unwrap();
+        fs::write(lib.join(".git"), "gitdir: ../elsewhere\n").unwrap();
+        assert!(check().unwrap().contains("contains a git repo"));
+        // A symlink is not followed, but its name still counts.
+        fs::remove_file(lib.join(".git")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), lib.join(".git")).unwrap();
+        assert!(check().unwrap().contains("contains a git repo"));
+        fs::remove_file(lib.join(".git")).unwrap();
+        assert!(check().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -28,10 +28,11 @@ Everything kamikaze lets you delete is something the next `cargo build`,
 - a NestJS `dist/` with no `src/` to rebuild it from
 - a folder that changed in the last 10 minutes, which a dev server or build
   may be using
-- a folder containing files tracked by git
+- a folder containing files tracked by git, by its own repo or by any repo
+  around it
 - a folder inside a git repo that git cannot read (for example a worktree
-  whose main checkout was moved or pruned), since kamikaze cannot prove
-  nothing in it is tracked
+  whose main checkout was moved or pruned, or a stray `.git` in a parent
+  folder), since kamikaze cannot prove nothing in it is tracked
 
 A folder only counts as a Rust build output when it is a `target/` next to a
 `Cargo.toml`, or carries both markers cargo writes (`.rustc_info.json` and a

@@ -218,44 +218,64 @@ fn find_up(dir: &Path, manifest: &str, locks: &[&str]) -> bool {
     false
 }
 
-/// What git says about the files under an artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What git says about the files under an artifact. Variants are ordered by
+/// how strongly they lock, so the answer for several repos is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum GitState {
     /// Not inside a git repository.
     NoRepo,
     /// Inside a repository and git confirms nothing under the path is tracked.
     Untracked,
-    /// Git reports tracked files under the path.
-    Tracked,
     /// Inside a repository, but git could not answer (failed to run, or
     /// exited non-zero, e.g. a worktree whose gitdir was pruned).
     Unknown,
+    /// Git reports tracked files under the path.
+    Tracked,
 }
 
-/// Does git track any file under `path`? Deleting tracked files would show
-/// up as changes and could lose uncommitted edits, so those are locked.
+/// Does any repo enclosing `project` track a file under `path`? Deleting
+/// tracked files would show up as changes and could lose uncommitted edits,
+/// so those are locked. Every enclosing repo is asked, not just the nearest:
+/// an outer repo can track files under a repo nested inside it.
 fn git_state(project: &Path, path: &Path) -> GitState {
-    // `symlink_metadata`, not `exists`: a `.git` symlink to a missing gitdir
-    // still means a repo is here, and git failing on it must lock.
-    let in_repo = project
+    project
         .ancestors()
-        .any(|d| d.join(".git").symlink_metadata().is_ok());
-    if !in_repo {
-        return GitState::NoRepo;
-    }
+        // `symlink_metadata`, not `exists`: a `.git` symlink to a missing
+        // gitdir still means a repo is here, and git failing on it must lock.
+        .filter(|d| d.join(".git").symlink_metadata().is_ok())
+        .map(|repo| ls_files(repo, path))
+        .max()
+        .unwrap_or(GitState::NoRepo)
+}
+
+/// Ask the repo at `repo` whether it tracks any file under `path`.
+fn ls_files(repo: &Path, path: &Path) -> GitState {
     let out = std::process::Command::new("git")
         .arg("-C")
-        .arg(project)
+        .arg(repo)
         .args(["ls-files", "-z", "--"])
         .arg(path)
         .stderr(std::process::Stdio::null())
         .output();
     match out {
         Err(_) => GitState::Unknown,
+        // A bare repo has no working tree, so it tracks nothing below it.
+        Ok(o) if !o.status.success() && is_bare(repo) => GitState::Untracked,
         Ok(o) if !o.status.success() => GitState::Unknown,
         Ok(o) if o.stdout.is_empty() => GitState::Untracked,
         Ok(_) => GitState::Tracked,
     }
+}
+
+/// Is the repo at `repo` (e.g. a dotfiles `git init --bare ~/.git`) bare?
+fn is_bare(repo: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.join(".git"))
+        .args(["rev-parse", "--is-bare-repository"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"true"))
 }
 
 /// Why deleting this artifact would not be a clean, lossless rebuild.
@@ -701,6 +721,48 @@ mod tests {
         git(&["add", "-f", "shop/vendor/pkg/a.php"]);
         let why = safety(Category::Laravel, "vendor", &shop, &vendor);
         assert!(why.unwrap().contains("tracked by git"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn outer_repo_tracking_under_a_nested_repo_locks() {
+        let root = tmp("nested");
+        let site = root.join("inner/site");
+        fs::create_dir_all(site.join("node_modules/q")).unwrap();
+        fs::write(site.join("node_modules/q/p.js"), "x").unwrap();
+        fs::write(site.join("package.json"), "{}").unwrap();
+        fs::write(site.join("package-lock.json"), "{}").unwrap();
+        git_init(&root);
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "-f", "inner/site/node_modules/q/p.js"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git add");
+        // A repo created later inside the outer one does not track the file.
+        git_init(&root.join("inner"));
+        let nm = site.join("node_modules");
+        let why = safety(Category::Node, "node_modules", &site, &nm);
+        assert!(why.unwrap().contains("tracked by git"));
+        // The outer repo cannot be read: still locked, even though the
+        // nearest repo answers cleanly.
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git"), "gitdir: /nonexistent/kamikaze-test\n").unwrap();
+        let why = safety(Category::Node, "node_modules", &site, &nm);
+        assert!(why.unwrap().contains("git could not read"));
+        // A bare repo at the outer `.git` (dotfiles style) tracks nothing
+        // here, so it must not lock what the nearest repo calls untracked.
+        fs::remove_file(root.join(".git")).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(root.join(".git"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git init --bare");
+        assert!(safety(Category::Node, "node_modules", &site, &nm).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

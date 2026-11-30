@@ -625,6 +625,19 @@ fn lock_is_stale(manifest: &Path, lock: &Path) -> bool {
     }
 }
 
+/// Whether an install of the artifact itself can clear a newer input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// Only a newer lockfile clears it.
+    Never,
+    /// A finished install does (`settled_by_install`).
+    Marker,
+    /// A finished install does, but only while the workspace file's catalogs
+    /// and overrides still match what the lockfile recorded: `pnpm install
+    /// --lockfile=false` rewrites the marker and leaves the lockfile behind.
+    MarkerIfAgrees,
+}
+
 /// One thing besides the project's own package.json that decides what an
 /// install resolves. It must be no newer than the lockfile, or the lockfile may
 /// no longer describe the next install.
@@ -636,7 +649,7 @@ enum Input {
     File {
         path: PathBuf,
         label: String,
-        settles: bool,
+        settles: Settle,
     },
     /// Something names an input that cannot be read (a `pnpmfile=` with no
     /// value, a malformed `patchedDependencies` entry, a patches dir that
@@ -781,7 +794,7 @@ fn patch_dir_inputs(dir: &Path, out: &mut Vec<Input>) {
             out.push(Input::File {
                 path: e.path(),
                 label: "patches/".to_string(),
-                settles: false,
+                settles: Settle::Never,
             });
         }
     }
@@ -859,13 +872,33 @@ fn install_marker(project: &Path, lock: &Path) -> Option<PathBuf> {
     (lock.file_name()? == "pnpm-lock.yaml").then(|| project.join("node_modules/.modules.yaml"))
 }
 
+/// Does the workspace file `yaml` still match what `lock` recorded of its
+/// catalogs and overrides? Both are read under the usual limits (regular
+/// files, no symlinks, a size cap); anything unreadable is `false`.
+fn yaml_agrees(yaml: &Path, lock: &Path) -> bool {
+    let read = |p: &Path, cap: u64| {
+        let md = p.symlink_metadata().ok()?;
+        (md.is_file() && md.len() <= cap)
+            .then(|| fs::read_to_string(p).ok())
+            .flatten()
+    };
+    match (
+        read(lock, lockfile::MAX_LOCK_BYTES),
+        read(yaml, MAX_CONFIG_BYTES),
+    ) {
+        (Some(l), Some(y)) => lockfile::pnpm_yaml_agrees(&l, &y),
+        _ => false,
+    }
+}
+
 /// Has an install finished since `input` was last edited? The marker must be
 /// a regular file (never a symlink) modified after `input`, which itself must
 /// be a regular file.
 ///
 /// Only inputs that a normal install leaves the lockfile alone for are settled
 /// this way, because only then a newer lockfile cannot be expected:
-/// - `pnpm-workspace.yaml` and an `.npmrc` with a pnpm lockfile: pnpm rewrites
+/// - `pnpm-workspace.yaml` (only while it agrees with the lockfile, see
+///   `yaml_agrees`) and an `.npmrc` with a pnpm lockfile: pnpm rewrites
 ///   the lockfile when `overrides` or a catalog change, and leaves it when a
 ///   setting such as `onlyBuiltDependencies` does, so a finished install shows
 ///   the edit was applied. (`lockfile=false` is excluded: pnpm then skips the
@@ -908,7 +941,12 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
         };
     };
     let is_pnpm = lock.file_name().is_some_and(|n| n == "pnpm-lock.yaml");
-    let input = |path: PathBuf, label: &str, settles: bool| Input::File {
+    let npmrc_settle = if is_pnpm {
+        Settle::Marker
+    } else {
+        Settle::Never
+    };
+    let input = |path: PathBuf, label: &str, settles: Settle| Input::File {
         path,
         label: label.to_string(),
         settles,
@@ -926,12 +964,12 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
             Ok(Some(text)) if npmrc_is_ignorable(&text) => {}
             Ok(Some(text)) => {
                 never_settled |= npmrc_sets_lockfile(&text);
-                out.push(input(p.clone(), ".npmrc", is_pnpm));
+                out.push(input(p.clone(), ".npmrc", npmrc_settle));
             }
             // A symlink or an unreadable file: judged by `input_is_newer`.
             Err(()) => {
                 never_settled = true;
-                out.push(input(p.clone(), ".npmrc", is_pnpm));
+                out.push(input(p.clone(), ".npmrc", npmrc_settle));
             }
         }
     }
@@ -958,11 +996,15 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
         }
     }
     for w in &workspaces {
-        out.push(input(w.clone(), "pnpm-workspace.yaml", true));
+        out.push(input(
+            w.clone(),
+            "pnpm-workspace.yaml",
+            Settle::MarkerIfAgrees,
+        ));
     }
     // pnpm loads either spelling of the hook file.
     for hook in [".pnpmfile.cjs", ".pnpmfile.mjs"] {
-        out.push(input(base.join(hook), hook, false));
+        out.push(input(base.join(hook), hook, Settle::Never));
     }
 
     // Paths named inside config files, each relative to the file naming it:
@@ -1004,7 +1046,7 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
                 out.push(Input::File {
                     path: p,
                     label,
-                    settles: false,
+                    settles: Settle::Never,
                 });
             }
             Err(()) => out.push(Input::Unsure(
@@ -1052,8 +1094,14 @@ fn newer_input_reason(project: &Path, lock: &Path) -> Option<String> {
             let newer = input_is_newer(path, lock);
             // A config input an install has since processed is settled, unless
             // an `.npmrc` turns the lockfile off.
-            let settled =
-                *settles && !inputs.never_settled && settled_by_install(path, marker.as_deref());
+            let settled = !inputs.never_settled
+                && match settles {
+                    Settle::Never => false,
+                    Settle::Marker => settled_by_install(path, marker.as_deref()),
+                    Settle::MarkerIfAgrees => {
+                        settled_by_install(path, marker.as_deref()) && yaml_agrees(path, lock)
+                    }
+                };
             (newer && !settled).then(|| because(label))
         }
         Input::Unsure(what) => Some(because(what)),
@@ -3864,6 +3912,122 @@ mod tests {
         assert!(node_why(&root).is_none());
         input_at(&root, "custom/x.patch", "x", t, true);
         assert!(node_why(&root).unwrap().contains("older than x.patch"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const PNPM_LOCK_RES: &str = "lockfileVersion: '9.0'
+
+catalogs:
+  default:
+    left-pad:
+      specifier: ^1.3.0
+      version: 1.3.0
+
+overrides:
+  left-pad: ^1.3.0
+
+importers:
+
+  .:
+    dependencies:
+      left-pad:
+        specifier: ^1.3.0
+        version: 1.3.0
+";
+    const AGREEING_YAML: &str = "catalog:\n  left-pad: ^1.3.0\noverrides:\n  left-pad: ^1.3.0\n";
+
+    /// A pnpm project locked by `lock`, whose `pnpm-workspace.yaml` was edited
+    /// after the lockfile and then installed with: the project's own marker is
+    /// newer than the edit.
+    fn yaml_edit_why(lock: &str, yaml: &str) -> Option<String> {
+        let dir = tmp("yamlagree");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let t = fresh_project(&dir, "pnpm-lock.yaml", lock, &manifest);
+        input_at(&dir, "pnpm-workspace.yaml", yaml, t, true);
+        marker_at(&dir, ".modules.yaml", t, 90);
+        let why = node_why(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        why
+    }
+
+    #[test]
+    fn an_install_settles_a_workspace_edit_only_while_the_lockfile_agrees() {
+        let locked = |why: Option<String>| why.unwrap().contains("older than pnpm-workspace.yaml");
+        // The #26 case: overrides added, installed with `--lockfile=false`, so
+        // the lockfile never learned of them.
+        assert!(locked(yaml_edit_why(
+            PNPM_LOCK,
+            "overrides:\n  left-pad: 2.0.0\n"
+        )));
+        // A catalog bump the lockfile does not have.
+        let bumped = "catalog:\n  left-pad: ^1.4.0\noverrides:\n  left-pad: ^1.3.0\n";
+        assert!(locked(yaml_edit_why(PNPM_LOCK_RES, bumped)));
+        // An override the lockfile recorded, then removed from the file.
+        assert!(locked(yaml_edit_why(
+            PNPM_LOCK_RES,
+            "catalog:\n  left-pad: ^1.3.0\n"
+        )));
+        // The file as the lockfile recorded it, plus a setting the lockfile
+        // does not store: a finished install settles it.
+        let more = format!("onlyBuiltDependencies:\n  - left-pad\n{AGREEING_YAML}");
+        assert!(yaml_edit_why(PNPM_LOCK_RES, &more).is_none());
+        assert!(yaml_edit_why(PNPM_LOCK, "onlyBuiltDependencies:\n  - a\n").is_none());
+        // An entry nothing depends on is not recorded, so it cannot matter.
+        let unused =
+            "catalog:\n  left-pad: ^1.3.0\n  unused: ^9.0.0\noverrides:\n  left-pad: ^1.3.0\n";
+        assert!(yaml_edit_why(PNPM_LOCK_RES, unused).is_none());
+        // A file this reader does not fully understand is never settled.
+        for yaml in [
+            "overrides: {left-pad: 2.0.0}\n",
+            "packageExtensions:\n  a:\n    dependencies:\n      b: '1'\n",
+            "peerDependencyRules:\n  ignoreMissing: [a]\n",
+            "someFutureSetting: true\n",
+            "overrides:\n\tleft-pad: 2.0.0\n",
+        ] {
+            assert!(locked(yaml_edit_why(PNPM_LOCK, yaml)), "{yaml:?}");
+        }
+        // A lockfile it cannot read is no proof either.
+        let old = "lockfileVersion: '5.4'\n";
+        assert!(locked(yaml_edit_why(
+            old,
+            "onlyBuiltDependencies:\n  - a\n"
+        )));
+    }
+
+    #[test]
+    fn an_ancestor_workspace_file_must_agree_with_the_members_lockfile() {
+        let root = tmp("yamlancestor");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let member = root.join("mono/apps/m");
+        let t = fresh_project(&member, "pnpm-lock.yaml", PNPM_LOCK_RES, &manifest);
+        marker_at(&member, ".modules.yaml", t, 90);
+        // The parent's overrides differ from what the member's lockfile has.
+        let mono = root.join("mono");
+        input_at(
+            &mono,
+            "pnpm-workspace.yaml",
+            "overrides:\n  left-pad: 2.0.0\n",
+            t,
+            true,
+        );
+        assert!(
+            node_why(&member)
+                .unwrap()
+                .contains("older than pnpm-workspace.yaml")
+        );
+        // A parent that agrees, plus a setting the lockfile does not store.
+        let agree = format!("onlyBuiltDependencies:\n  - a\n{AGREEING_YAML}");
+        input_at(&mono, "pnpm-workspace.yaml", &agree, t, true);
+        assert!(node_why(&member).is_none());
+        // Each file on its own: a second, disagreeing one keeps the lock.
+        input_at(
+            &member,
+            "pnpm-workspace.yaml",
+            "overrides:\n  left-pad: 3.0.0\n",
+            t,
+            true,
+        );
+        assert!(node_why(&member).is_some());
         fs::remove_dir_all(root).unwrap();
     }
 

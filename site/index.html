@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kamikaze: delete what builds back</title>
+<meta name="description" content="kamikaze finds the build outputs and dependency folders eating your drive across eleven kinds of project, and deletes the ones you pick.">
+<meta name="theme-color" content="#232634">
+<meta property="og:title" content="kamikaze: delete what builds back">
+<meta property="og:description" content="kamikaze finds the build outputs and dependency folders eating your drive across eleven kinds of project, and deletes the ones you pick.">
+<meta property="og:type" content="website">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/SpaceGrotesk-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/JetBrainsMono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="page">
+
+<header class="wrap nav">
+  <div class="logo">
+    <span class="logo-name">kamikaze</span>
+    <span class="kanji" lang="ja">神風</span>
+  </div>
+  <nav class="nav-links" aria-label="Main">
+    <a href="#safe">Safe by default</a>
+    <a href="#what">What it cleans</a>
+    <a href="#install">Install</a>
+    <a class="nav-gh" href="https://github.com/amornnan19/kamikaze" rel="noopener">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <section id="hero" class="wrap hero">
+    <div class="hero-copy">
+      <h1 class="kz-in d1">Free your disk. Keep only what <span class="red">builds back</span></h1>
+      <p class="hero-lede kz-in d2">kamikaze finds the build outputs and dependency folders eating your drive across eleven kinds of project, and deletes the ones you pick. It refuses anything the next build or install cannot restore exactly.</p>
+      <div class="hero-cta kz-in d3">
+        <a class="btn-primary" href="#install">Install kamikaze</a>
+        <a class="btn-link" href="https://github.com/amornnan19/kamikaze" rel="noopener">View source</a>
+      </div>
+    </div>
+
+    <p class="vh">Terminal showing kamikaze listing build folders, marking the recommended ones and deleting them</p>
+    <p class="vh" id="copy-status" role="status" aria-live="polite"></p>
+    <div class="term kz-in d4" id="term" aria-hidden="true">
+      <div class="term-bar">
+        <span class="dot dot-r"></span>
+        <span class="dot dot-y"></span>
+        <span class="dot dot-g"></span>
+        <span class="term-title">kamikaze</span>
+      </div>
+      <div class="term-body">
+        <div class="term-head"><span class="term-badge">神風 kamikaze</span><span>~/code</span></div>
+        <div class="term-sum"><span class="t-all">[All]</span> 19 dirs, 1.2 G total &nbsp;&nbsp; <span class="t-rec">recommended: 619.2 M</span> &nbsp;&nbsp; <span class="sum" id="sum">marked: 0</span></div>
+        <div class="term-table">
+          <div class="kz-row row row-head"><span></span><span class="c-size">SIZE</span><span>TYPE</span><span>DIR</span><span class="kz-hide">LAST USE</span><span class="kz-hide">PROJECT</span><span>NOTE</span></div>
+          <div class="kz-row row row-all"><span class="c-mark">[ ]</span><span class="c-size">1.1 G</span><span></span><span>Select all</span><span class="kz-hide"></span><span class="kz-hide">17 dirs</span><span class="c-note"></span></div>
+          <div class="kz-row row row-hl"><span class="c-mark">[ ]</span><span class="c-size">333.8 M</span><span>Rust</span><span>target</span><span class="kz-hide">12 days</span><span class="kz-hide">engine</span><span class="c-note"></span></div>
+          <div class="kz-row row" data-rec="1"><span class="c-mark">[ ]</span><span class="c-size">181.2 M</span><span>Next.js</span><span>node_modules</span><span class="kz-hide">46 days</span><span class="kz-hide">webshop</span><span class="c-note"><span class="tag tag-rec">(recommend)</span> <span class="note">unused for 46 days</span></span></div>
+          <div class="kz-row row"><span class="c-mark">[ ]</span><span class="c-size">114.4 M</span><span>NestJS</span><span>node_modules</span><span class="kz-hide">3 days</span><span class="kz-hide">api-gateway</span><span class="c-note"></span></div>
+          <div class="kz-row row" data-rec="1"><span class="c-mark">[ ]</span><span class="c-size">104.9 M</span><span>Rust</span><span>target</span><span class="kz-hide">121 days</span><span class="kz-hide">old-cli</span><span class="c-note"><span class="tag tag-rec">(recommend)</span> <span class="note">unused for 121 days</span></span></div>
+          <div class="kz-row row" data-rec="1"><span class="c-mark">[ ]</span><span class="c-size">66.8 M</span><span>Laravel</span><span>node_modules</span><span class="kz-hide">71 days</span><span class="kz-hide">blog</span><span class="c-note"><span class="tag tag-rec">(recommend)</span> <span class="note">unused for 71 days</span></span></div>
+          <div class="kz-row row" data-rec="1"><span class="c-mark">[ ]</span><span class="c-size">42.9 M</span><span>Python</span><span>.venv</span><span class="kz-hide">60 days</span><span class="kz-hide">notebook</span><span class="c-note"><span class="tag tag-rec">(recommend)</span> <span class="note">unused for 60 days</span></span></div>
+          <div class="kz-row row row-lock"><span class="c-mark"> - </span><span class="c-size">33.4 M</span><span>Node.js</span><span>node_modules</span><span class="kz-hide">5 days</span><span class="kz-hide">landing</span><span class="c-note"><span class="tag tag-lock">(locked)</span> <span class="note">no lockfile, reinstall may change versions</span></span></div>
+          <div class="kz-row row" data-rec="1"><span class="c-mark">[ ]</span><span class="c-size">19.1 M</span><span>.NET</span><span>obj</span><span class="kz-hide">33 days</span><span class="kz-hide">orders-api</span><span class="c-note"><span class="tag tag-rec">(recommend)</span> <span class="note">unused for 33 days</span></span></div>
+          <div class="kz-row row row-lock"><span class="c-mark"> - </span><span class="c-size">14.3 M</span><span>.NET</span><span>bin</span><span class="kz-hide">33 days</span><span class="kz-hide">orders-api</span><span class="c-note"><span class="tag tag-lock">(locked)</span> <span class="note">may hold app data a build does not recreate</span></span></div>
+        </div>
+        <div class="term-hint" id="hint">↑↓ move   space mark   r recommended   a all/none   d delete   s rescan   c category   p folder   q quit</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how" class="band">
+    <div class="wrap how">
+      <h2 class="kz-rev">Scan, pick, delete</h2>
+      <ol class="steps">
+          <li class="step">
+            <div class="step-title">Scan</div>
+            <div class="step-body">Point it at your projects folder. It walks every project and lists build outputs and dependency folders with their sizes.</div>
+            <div class="step-keys"><kbd>enter</kbd></div>
+          </li>
+          <li class="step">
+            <div class="step-title">Pick</div>
+            <div class="step-body">Mark everything recommended, or move through the list and mark rows yourself. Locked rows cannot be marked.</div>
+            <div class="step-keys"><kbd>r</kbd><kbd>space</kbd></div>
+          </li>
+          <li class="step">
+            <div class="step-title">Delete</div>
+            <div class="step-body">Confirm, and each safety check runs once more before the folders are removed. Your next build or install brings them back.</div>
+            <div class="step-keys"><kbd>d</kbd><kbd>y</kbd></div>
+          </li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="safe" class="wrap safe">
+    <div class="safe-copy">
+      <h2>If it cannot come back exactly, it stays <span class="locked">(locked)</span></h2>
+      <p>Cleaning tools earn their bad reputation by deleting something you needed. kamikaze only lets you mark a folder when a reinstall or rebuild restores it exactly. When it is unsure, it locks, and every check runs again right before the delete.</p>
+      <p>Symlinks are never followed. Global caches are view only.</p>
+      <a class="safe-link" href="https://github.com/amornnan19/kamikaze#safe-by-default" rel="noopener">Read the full list of checks</a>
+    </div>
+    <ul class="locks">
+          <li>
+            <div class="lock-title"><b>(locked)</b> <span>No lockfile</span></div>
+            <div class="lock-body">A node_modules or vendor with no lockfile could come back with different versions.</div>
+          </li>
+          <li>
+            <div class="lock-title"><b>(locked)</b> <span>Lockfile older than the manifest</span></div>
+            <div class="lock-body">npm and pnpm lockfiles are read, so a reinstall that would change versions is caught.</div>
+          </li>
+          <li>
+            <div class="lock-title"><b>(locked)</b> <span>Tracked by git</span></div>
+            <div class="lock-body">Folders holding files tracked by their own repo, or any repo around them, are never offered.</div>
+          </li>
+          <li>
+            <div class="lock-title"><b>(locked)</b> <span>Changed in the last 10 minutes</span></div>
+            <div class="lock-body">A dev server or build may still be using it.</div>
+          </li>
+          <li>
+            <div class="lock-title"><b>(locked)</b> <span>Cannot be rebuilt</span></div>
+            <div class="lock-body">A Rust target with no Cargo.toml, or a NestJS dist with no src, has nothing to restore it from.</div>
+          </li>
+    </ul>
+  </section>
+
+  <section id="what" class="band">
+    <div class="wrap what">
+      <div class="what-head">
+        <div class="what-title">
+          <h2><span class="br">[</span><span class="n">11</span><span class="br">]</span> Ecosystems</h2>
+          <div class="what-rule"></div>
+        </div>
+        <p class="what-note">Pick a category or leave it on All. Folders untouched for 30 days or more are marked <b>(recommend)</b></p>
+        <div class="tree-cols">
+        <div class="tree-col">
+          <div class="tree-root" aria-hidden="true">.</div>
+          <ul class="kz-tree">
+            <li class="kz-node kz-rev">
+              <div class="cat-name">Rust</div>
+              <div class="cat-tags"><span class="kz-tag">target/</span></div>
+            </li>
+            <li class="kz-node kz-rev">
+              <div class="cat-name">Node.js</div>
+              <div class="cat-tags"><span class="kz-tag">node_modules/</span></div>
+            </li>
+            <li class="kz-node kz-rev">
+              <div class="cat-name">Next.js</div>
+              <div class="cat-tags"><span class="kz-tag">.next/</span><span class="kz-tag">node_modules/</span></div>
+            </li>
+            <li class="kz-node kz-rev">
+              <div class="cat-name">NestJS</div>
+              <div class="cat-tags"><span class="kz-tag">dist/</span><span class="kz-tag">node_modules/</span></div>
+            </li>
+            <li class="kz-node kz-rev">
+              <div class="cat-name">Laravel</div>
+              <div class="cat-tags"><span class="kz-tag">vendor/</span><span class="kz-tag">node_modules/</span><span class="kz-tag">storage/framework/views</span></div>
+            </li>
+            <li class="kz-node kz-rev kz-last">
+              <div class="cat-name">Python</div>
+              <div class="cat-tags"><span class="kz-tag">.venv/</span><span class="kz-tag">.pytest_cache/</span><span class="kz-tag">.mypy_cache/</span><span class="kz-tag">.ruff_cache/</span><span class="kz-tag">.tox/</span><span class="kz-tag">__pycache__/</span></div>
+            </li>
+          </ul>
+        </div>
+        <div class="tree-col">
+          <div class="tree-root" aria-hidden="true">.</div>
+          <ul class="kz-tree">
+            <li class="kz-node kz-rev">
+              <div class="cat-name">Go</div>
+              <div class="cat-tags"><span class="kz-tag">vendor/</span></div>
+            </li>
+            <li class="kz-node kz-rev">
+              <div class="cat-name">Flutter</div>
+              <div class="cat-tags"><span class="kz-tag">build/</span><span class="kz-tag">.dart_tool/</span></div>
+            </li>
+            <li class="kz-node kz-rev">
+              <div class="cat-name">JVM</div>
+              <div class="cat-tags"><span class="kz-tag">build/</span><span class="kz-tag">.gradle/</span><span class="kz-tag">target/</span></div>
+            </li>
+            <li class="kz-node kz-rev">
+              <div class="cat-name">Apple</div>
+              <div class="cat-tags"><span class="kz-tag">Pods/</span><span class="kz-tag">.build/</span></div>
+            </li>
+            <li class="kz-node kz-rev kz-last">
+              <div class="cat-name">.NET</div>
+              <div class="cat-tags"><span class="kz-tag">obj/</span><span class="kz-tag">bin/ stays locked</span></div>
+            </li>
+          </ul>
+        </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="install" class="wrap install">
+    <div class="install-copy">
+      <h2>One command, then <span class="mono">kamikaze</span></h2>
+      <p>Needs a Rust toolchain. On the first run it asks which folder holds your projects and remembers the answer.</p>
+    </div>
+    <div class="blocks">
+        <div class="block">
+          <div class="block-lines">
+            <code><span class="prompt" aria-hidden="true">$</span> cargo install <span class="nb">--git</span> https://github.com/amornnan19/kamikaze <span class="nb">--locked</span> <span class="nb">--root</span> ~/.local</code>
+          </div>
+          <button type="button" class="copy" aria-label="Copy install command" data-copy="cargo install --git https://github.com/amornnan19/kamikaze --locked --root ~/.local">Copy</button>
+        </div>
+        <div class="block">
+          <div class="block-lines">
+            <code><span class="prompt" aria-hidden="true">$</span> kamikaze ~/code</code>
+            <code><span class="prompt" aria-hidden="true">$</span> kamikaze <span class="nb">-c</span> next,laravel</code>
+            <code><span class="prompt" aria-hidden="true">$</span> kamikaze <span class="nb">--list</span> <span class="nb">--global</span></code>
+            <code><span class="prompt" aria-hidden="true">$</span> kamikaze <span class="nb">--update</span></code>
+          </div>
+          <button type="button" class="copy" aria-label="Copy usage commands" data-copy="kamikaze ~/code&#10;kamikaze -c next,laravel&#10;kamikaze --list --global&#10;kamikaze --update">Copy</button>
+        </div>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div class="logo"><span class="logo-name">kamikaze</span><span class="kanji" lang="ja">神風</span><span>delete what builds back</span></div>
+    <a class="foot-link" href="https://github.com/amornnan19/kamikaze" rel="noopener">github.com/amornnan19/kamikaze</a>
+  </div>
+</footer>
+
+</div>
+</body>
+</html>

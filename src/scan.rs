@@ -67,7 +67,7 @@ impl Category {
             Category::Next => ".next/, node_modules/",
             Category::Nest => "dist/, node_modules/",
             Category::Laravel => "vendor/, node_modules/, storage/framework/views",
-            Category::Python => ".venv/, venv/, tool caches",
+            Category::Python => ".venv/, venv/, tool caches, __pycache__",
             Category::Go => "vendor/",
             Category::Flutter => "build/, .dart_tool/",
             Category::Jvm => "build/, .gradle/, target/ (Maven)",
@@ -321,7 +321,10 @@ fn artifact_present(cat: Category, kind: &str, project: &Path, path: &Path) -> b
 
 /// Names never descended into while looking for projects.
 fn always_skip(name: &str) -> bool {
-    matches!(name, "node_modules" | ".next" | ".git" | ".Trash")
+    matches!(
+        name,
+        "node_modules" | ".next" | ".git" | ".Trash" | "__pycache__"
+    )
 }
 
 /// Artifacts touched this recently are probably in use by a running build
@@ -330,6 +333,16 @@ pub const IN_USE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// Does `path` still look like an artifact that is safe to delete?
 pub fn still_deletable(f: &Found) -> bool {
+    // A grouped row: `path` is only the project, so the single-path shape
+    // checks do not apply. The parts are checked one by one instead.
+    if f.kind == PYCACHE {
+        return f.category == Category::Python
+            && project_categories(&f.project).contains(&Category::Python)
+            && f.path == f.project
+            && !f.parts.is_empty()
+            && f.blocked.is_none()
+            && pycache_reason(&f.project, &f.parts).is_none();
+    }
     let shape_ok = match f.category {
         Category::Rust => is_cargo_target(&f.path),
         cat => {
@@ -342,9 +355,101 @@ pub fn still_deletable(f: &Found) -> bool {
     };
     f.blocked.is_none()
         && shape_ok
+        && f.parts.as_slice() == std::slice::from_ref(&f.path)
         && f.path.is_dir()
         && !f.path.is_symlink()
         && safety_all(f.category, f.kind, &f.project, &f.path).is_none()
+}
+
+/// Kind of the grouped row that holds every `__pycache__` of a Python project.
+const PYCACHE: &str = "__pycache__";
+
+/// Every `__pycache__` dir of a Python project, sorted. Symlinks are not
+/// followed. The walk stays out of `.git`, `node_modules`, virtualenvs
+/// (anything with a `pyvenv.cfg`, whatever its name), Python's own artifact
+/// dirs, and subdirs that are Python projects with a row of their own.
+fn pycache_dirs(project: &Path) -> Vec<PathBuf> {
+    let artifact_roots: Vec<&str> = artifacts(Category::Python)
+        .iter()
+        .filter_map(|(rel, _)| rel.split('/').next())
+        .collect();
+    let mut found = Vec::new();
+    let mut stack = vec![project.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            // `DirEntry::file_type` does not follow symlinks.
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let p = e.path();
+            let name = e.file_name();
+            let name = name.to_str().unwrap_or("");
+            if name == PYCACHE {
+                found.push(p);
+            } else if !matches!(name, ".git" | "node_modules")
+                && !artifact_roots.contains(&name)
+                && !p.join("pyvenv.cfg").is_file()
+                && !project_categories(&p).contains(&Category::Python)
+            {
+                stack.push(p);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Why a project's `__pycache__` dirs must not be deleted: the first problem
+/// found across `parts`, `None` when every one is safe to remove.
+fn pycache_reason(project: &Path, parts: &[PathBuf]) -> Option<String> {
+    parts.iter().find_map(|part| {
+        if !is_plain_pycache(project, part) {
+            return Some("not a plain __pycache__ dir".to_string());
+        }
+        let Ok(rd) = fs::read_dir(part) else {
+            return Some("part of it cannot be read, cannot check it".to_string());
+        };
+        let only_pyc = rd.into_iter().all(|e| {
+            e.is_ok_and(|e| {
+                e.file_type().is_ok_and(|t| t.is_file())
+                    && matches!(
+                        Path::new(&e.file_name())
+                            .extension()
+                            .and_then(|x| x.to_str()),
+                        Some("pyc" | "pyo")
+                    )
+            })
+        });
+        if !only_pyc {
+            return Some("holds files other than .pyc, a run would not recreate them".to_string());
+        }
+        safety(Category::Python, PYCACHE, project, part)
+    })
+}
+
+/// Is `part` a real `__pycache__` dir inside `project`, reached without
+/// passing a symlink, `.git`, `node_modules` or a virtualenv?
+fn is_plain_pycache(project: &Path, part: &Path) -> bool {
+    let is_real_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let Ok(rel) = part.strip_prefix(project) else {
+        return false;
+    };
+    if part.file_name().is_none_or(|n| n != PYCACHE) || !is_real_dir(part) {
+        return false;
+    }
+    let mut cur = project.to_path_buf();
+    let between = rel.parent().into_iter().flat_map(Path::components);
+    for c in between {
+        cur.push(c);
+        let bad_name = cur
+            .file_name()
+            .is_some_and(|n| n == ".git" || n == "node_modules");
+        if bad_name || !is_real_dir(&cur) || cur.join("pyvenv.cfg").is_file() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Delete an artifact after re-running every check. Removes only `f.parts`.
@@ -750,6 +855,33 @@ fn push(
     });
 }
 
+/// Push the one `__pycache__` row of a Python project, if it has any.
+fn push_pycache(out: &mut Vec<Found>, project: PathBuf) {
+    let parts = pycache_dirs(&project);
+    if parts.is_empty() {
+        return;
+    }
+    let size = parts.iter().map(|p| reclaimable_size(p)).sum();
+    let last_used = parts.iter().filter_map(|p| last_activity(p)).max();
+    let blocked = pycache_reason(&project, &parts);
+    let recommend = if blocked.is_none() {
+        recommendation(last_used, clock())
+    } else {
+        None
+    };
+    out.push(Found {
+        category: Category::Python,
+        kind: PYCACHE,
+        path: project.clone(),
+        parts,
+        project,
+        size,
+        last_used,
+        recommend,
+        blocked,
+    });
+}
+
 /// Find artifacts of the wanted categories below `root`.
 pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: &mut Seen) {
     let home = home();
@@ -760,7 +892,8 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
         // Artifact dirs of every detected category are never descended into,
         // wanted or not: they hold dependencies, not projects.
         let mut artifact_roots: Vec<&str> = Vec::new();
-        for cat in project_categories(&dir) {
+        let cats = project_categories(&dir);
+        for &cat in &cats {
             for (rel, kind) in artifacts(cat) {
                 let p = dir.join(rel);
                 // A name shared with ordinary folders (`build`, `vendor`,
@@ -779,6 +912,9 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
                     push(out, cat, kind, p, dir.clone());
                 }
             }
+        }
+        if want.contains(&Category::Python) && cats.contains(&Category::Python) {
+            push_pycache(out, dir.clone());
         }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
@@ -1937,6 +2073,206 @@ mod tests {
         assert!(locked.blocked.is_some());
         assert!(delete(locked).is_err());
         assert!(root.join("locked/node_modules/x/y.js").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn pycache_row(found: &[Found], project: &Path) -> Option<Found> {
+        found
+            .iter()
+            .find(|f| f.kind == PYCACHE && f.project == project)
+            .cloned()
+    }
+
+    #[test]
+    fn finds_pycache_as_one_row_per_project() {
+        let root = tmp("pycache");
+        layout(
+            &root,
+            &[
+                "pyproject.toml",
+                "pkg/a/__pycache__/x.pyc",
+                "pkg/b/__pycache__/y.pyc",
+                "tests/__pycache__/z.pyc",
+                ".venv/pyvenv.cfg",
+                ".venv/lib/__pycache__/v.pyc",
+                // A venv under any name is not ours to walk.
+                "env/pyvenv.cfg",
+                "env/lib/__pycache__/w.pyc",
+                "sub/pyproject.toml",
+                "sub/__pycache__/s.pyc",
+            ],
+        );
+        fs::write(root.join("pkg/a/__pycache__/x.pyc"), vec![0u8; 8192]).unwrap();
+        fs::write(root.join("tests/__pycache__/z.pyc"), vec![0u8; 8192]).unwrap();
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let main = pycache_row(&found, &root).unwrap();
+        let parts: Vec<_> = main
+            .parts
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                "pkg/a/__pycache__",
+                "pkg/b/__pycache__",
+                "tests/__pycache__"
+            ]
+        );
+        assert_eq!(
+            main.size,
+            main.parts.iter().map(|p| reclaimable_size(p)).sum::<u64>()
+        );
+        assert!(main.size > 0);
+        assert!(main.blocked.is_none());
+        assert!(still_deletable(&main));
+        let sub = pycache_row(&found, &root.join("sub")).unwrap();
+        assert_eq!(sub.parts, [root.join("sub/__pycache__")]);
+        assert!(still_deletable(&sub));
+        // Only the rows asked for: Node.js alone finds none.
+        let node: HashSet<_> = [Category::Node].into_iter().collect();
+        assert!(scan_all(std::slice::from_ref(&root), &node, false).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pycache_with_other_files_locks() {
+        let root = tmp("pycacheother");
+        layout(
+            &root,
+            &[
+                "pyproject.toml",
+                "a/__pycache__/x.pyc",
+                "b/__pycache__/y.pyo",
+                "b/__pycache__/notes.py",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let row = pycache_row(&found, &root).unwrap();
+        assert!(
+            row.blocked
+                .as_deref()
+                .unwrap()
+                .contains("holds files other than .pyc")
+        );
+        assert!(row.recommend.is_none());
+        assert!(!still_deletable(&row));
+        // A subdir inside a `__pycache__` is not a `.pyc` either.
+        fs::remove_file(root.join("b/__pycache__/notes.py")).unwrap();
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert!(pycache_row(&found, &root).unwrap().blocked.is_none());
+        layout(&root, &["b/__pycache__/sub/"]);
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert!(pycache_row(&found, &root).unwrap().blocked.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pycache_symlink_is_not_collected() {
+        let root = tmp("pycachelink");
+        let outside = tmp("pycacheout");
+        layout(&root, &["pyproject.toml", "tests/__pycache__/z.pyc"]);
+        layout(&outside, &["cache/q.pyc"]);
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        std::os::unix::fs::symlink(outside.join("cache"), root.join("pkg/__pycache__")).unwrap();
+        // A symlinked dir between the project and a `__pycache__` is not walked.
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        layout(&outside, &["deep/__pycache__/r.pyc"]);
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let row = pycache_row(&found, &root).unwrap();
+        assert_eq!(row.parts, [root.join("tests/__pycache__")]);
+        assert!(delete(&row).is_ok());
+        assert!(outside.join("cache/q.pyc").is_file());
+        assert!(outside.join("deep/__pycache__/r.pyc").is_file());
+        // A symlink handed in directly is refused as not a plain dir.
+        let sneaky = root.join("pkg/__pycache__");
+        let why = pycache_reason(&root, &[sneaky]);
+        assert!(why.unwrap().contains("not a plain __pycache__ dir"));
+        let via_link = root.join("linked/deep/__pycache__");
+        assert!(
+            pycache_reason(&root, &[via_link])
+                .unwrap()
+                .contains("not a plain")
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn tracked_pyc_locks_the_row() {
+        let root = tmp("pycachegit");
+        git_init(&root);
+        layout(
+            &root,
+            &[
+                "pyproject.toml",
+                "a/__pycache__/x.pyc",
+                "b/__pycache__/y.pyc",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert!(pycache_row(&found, &root).unwrap().blocked.is_none());
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "-f", "b/__pycache__/y.pyc"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git add");
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let row = pycache_row(&found, &root).unwrap();
+        assert!(row.blocked.as_deref().unwrap().contains("tracked by git"));
+        assert!(!still_deletable(&row));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_removes_only_pycache_parts() {
+        let root = tmp("pycachedel");
+        layout(
+            &root,
+            &[
+                "pyproject.toml",
+                "uv.lock",
+                "app.py",
+                "pkg/a/__pycache__/x.pyc",
+                "pkg/a/mod.py",
+                "tests/__pycache__/z.pyc",
+                "tests/test_a.py",
+                ".venv/pyvenv.cfg",
+                ".venv/lib/__pycache__/v.pyc",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let row = pycache_row(&found, &root).unwrap();
+        assert_eq!(row.parts.len(), 2);
+        assert!(delete(&row).is_ok());
+        for gone in ["pkg/a/__pycache__", "tests/__pycache__"] {
+            assert!(!root.join(gone).exists(), "{gone}");
+        }
+        for kept in [
+            "pyproject.toml",
+            "app.py",
+            "pkg/a/mod.py",
+            "tests/test_a.py",
+            ".venv/lib/__pycache__/v.pyc",
+        ] {
+            assert!(root.join(kept).exists(), "{kept}");
+        }
+        assert!(root.is_dir());
+
+        // Race: a file that is not `.pyc` appears after the scan. Nothing goes.
+        layout(
+            &root,
+            &["pkg/a/__pycache__/x.pyc", "tests/__pycache__/z.pyc"],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let row = pycache_row(&found, &root).unwrap();
+        layout(&root, &["tests/__pycache__/added.py"]);
+        assert!(delete(&row).is_err());
+        assert!(root.join("pkg/a/__pycache__/x.pyc").is_file());
+        assert!(root.join("tests/__pycache__/z.pyc").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 

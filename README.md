@@ -33,6 +33,10 @@ Everything kamikaze lets you delete is something the next `cargo build`,
   whose main checkout was moved or pruned), since kamikaze cannot prove
   nothing in it is tracked
 
+A folder only counts as a Rust build output when it is a `target/` next to a
+`Cargo.toml`, or carries both markers cargo writes (`.rustc_info.json` and a
+`CACHEDIR.TAG`).
+
 Each check runs again right before deletion. Symlinks are never followed, and
 folders untouched for 30 days or more are marked **(recommend)**.
 

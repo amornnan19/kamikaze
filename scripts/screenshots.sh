@@ -15,7 +15,7 @@ WORK=$(mktemp -d)
 BIN="$ROOT/target/release/kamikaze"
 CHROME=${CHROME:-chrome-headless}
 COLS=120
-ROWS=27
+ROWS=28
 
 cargo build --release --manifest-path "$ROOT/Cargo.toml" -q
 
@@ -77,6 +77,10 @@ mkdir -p notebook/.venv
 echo 'home = /usr/bin' > notebook/.venv/pyvenv.cfg
 blob notebook/.venv/lib/site-packages.bin 45000000
 age 202610010000 notebook/.venv notebook/.venv/lib
+blob notebook/app/__pycache__/main.cpython-312.pyc 900000
+blob notebook/app/models/__pycache__/user.cpython-312.pyc 700000
+blob notebook/tests/__pycache__/test_app.cpython-312-pytest-8.pyc 600000
+age 202610010000 notebook/app/__pycache__ notebook/app/models/__pycache__ notebook/tests/__pycache__
 
 mkdir -p gateway/vendor/github.com
 echo 'module gateway' > gateway/go.mod

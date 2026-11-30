@@ -513,7 +513,7 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             "no Package.resolved, swift build may change versions",
         ),
         (Category::Dotnet, "obj") => dotnet_lock_reason(project),
-        (Category::Dotnet, "bin") => dotnet_bin_reason(project),
+        (Category::Dotnet, "bin") => dotnet_bin_reason(),
         (Category::Go, "go vendor") => lock_reason(
             project,
             "go.mod",
@@ -620,50 +620,11 @@ fn dotnet_lock_reason(project: &Path) -> Option<String> {
         .then(|| "no packages.lock.json, restore may change versions".to_string())
 }
 
-/// `bin/` holds build output, but apps also write runtime data there (a
-/// SQLite file, uploads). Files written well after the last build are not
-/// output, so they lock it; so does a missing `obj/` to compare against.
-fn dotnet_bin_reason(project: &Path) -> Option<String> {
-    let obj = project.join("obj");
-    if !obj.is_dir() {
-        return Some("no obj/, cannot tell build output from app data".to_string());
-    }
-    let written_later = match (
-        newest_file_mtime(&project.join("bin")),
-        newest_file_mtime(&obj),
-    ) {
-        (Some(bin), Some(obj)) => bin.duration_since(obj).is_ok_and(|d| d > BUILD_SLACK),
-        (Some(_), None) => true,
-        _ => false,
-    };
-    if written_later {
-        return Some("has files written after the last build, may be app data".to_string());
-    }
-    dotnet_lock_reason(project)
-}
-
-/// Files in `bin/` up to this much newer than the newest file in `obj/` still
-/// count as written by the build.
-const BUILD_SLACK: Duration = Duration::from_secs(60);
-
-/// Newest mtime of any file under `dir`. Symlinks are not followed.
-fn newest_file_mtime(dir: &Path) -> Option<SystemTime> {
-    let mut newest = None;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let Ok(md) = e.path().symlink_metadata() else {
-                continue;
-            };
-            if md.is_dir() {
-                stack.push(e.path());
-            } else if let Ok(t) = md.modified() {
-                newest = newest.max(Some(t));
-            }
-        }
-    }
-    newest
+/// `bin/` holds build output, but apps run from it also write runtime data
+/// there (a SQLite file, logs, uploads) that no build recreates. Telling the
+/// two apart needs MSBuild's own file list, so until then `bin/` is locked.
+fn dotnet_bin_reason() -> Option<String> {
+    Some("may hold app data a build does not recreate".to_string())
 }
 
 /// Lock reason for a project with one manifest and one lockfile next to it:
@@ -1707,9 +1668,10 @@ mod tests {
                 ("web/obj".into(), ".NET"),
             ]
         );
-        // Only `web` has packages.lock.json and both dirs, so only it is free.
+        // Only `web` has packages.lock.json, so only its obj/ is free; bin/
+        // is always locked.
         assert!(find(&found, "web/obj").blocked.is_none());
-        assert!(find(&found, "web/bin").blocked.is_none());
+        assert!(find(&found, "web/bin").blocked.is_some());
         assert!(find(&found, "vb/bin").blocked.is_some());
         assert!(find(&found, "fs/obj").blocked.is_some());
         assert!(still_deletable(find(&found, "web/obj")));
@@ -1738,12 +1700,9 @@ mod tests {
     }
 
     #[test]
-    fn dotnet_bin_locks_on_app_data_or_stale_inputs() {
+    fn dotnet_bin_is_always_locked() {
         let root = tmp("dnbin");
         let app = root.join("app");
-        let why = || safety(Category::Dotnet, "bin", &app, &app.join("bin"));
-        let hour = Duration::from_secs(3600);
-        let now = SystemTime::now();
         layout(
             &root,
             &[
@@ -1754,31 +1713,19 @@ mod tests {
                 "app/bin/Debug/net8.0/app.db",
             ],
         );
-        // Everything written together: build output only.
-        assert!(why().is_none());
-        // Runtime data written an hour after the build.
-        set_mtime(&app.join("obj/x"), now - 2 * hour);
-        set_mtime(&app.join("bin/Debug/net8.0/App.dll"), now - 2 * hour);
-        set_mtime(&app.join("bin/Debug/net8.0/app.db"), now - hour);
-        assert!(why().unwrap().contains("written after the last build"));
-        // Within the slack of the build it is still output.
+        // A later build makes App.dll the newest file again, so no mtime
+        // rule can tell app.db from output: bin/ stays locked.
+        let why = safety(Category::Dotnet, "bin", &app, &app.join("bin"));
+        assert!(why.unwrap().contains("may hold app data"));
+        // obj/ in the same project, with a lockfile, is still deletable.
+        assert!(safety(Category::Dotnet, "obj", &app, &app.join("obj")).is_none());
+        // A stale project file against the lockfile locks obj/.
         set_mtime(
-            &app.join("bin/Debug/net8.0/app.db"),
-            now - 2 * hour + Duration::from_secs(30),
+            &app.join("packages.lock.json"),
+            SystemTime::now() - Duration::from_secs(3 * 3600),
         );
-        assert!(why().is_none());
-        // A stale project file against the lockfile locks.
-        set_mtime(&app.join("packages.lock.json"), now - 3 * hour);
-        assert!(
-            why()
-                .unwrap()
-                .contains("packages.lock.json older than App.csproj")
-        );
-        let obj_why = || safety(Category::Dotnet, "obj", &app, &app.join("obj"));
-        assert!(obj_why().unwrap().contains("packages.lock.json older"));
-        // Without obj/ there is nothing to compare against.
-        fs::remove_dir_all(app.join("obj")).unwrap();
-        assert!(why().unwrap().contains("no obj/"));
+        let obj_why = safety(Category::Dotnet, "obj", &app, &app.join("obj"));
+        assert!(obj_why.unwrap().contains("packages.lock.json older"));
         fs::remove_dir_all(root).unwrap();
     }
 

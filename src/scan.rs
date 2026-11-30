@@ -625,18 +625,257 @@ fn lock_is_stale(manifest: &Path, lock: &Path) -> bool {
     }
 }
 
-/// Files next to the lockfile that change what an install resolves without
-/// being a dependency spec, so a lockfile older than any of them cannot be
-/// trusted even when its specs match `package.json`:
-/// - `pnpm-workspace.yaml`: pnpm reads `overrides` and catalogs from it, even
-///   in a single project;
-/// - `.pnpmfile.cjs`: `readPackage` hooks rewrite dependencies;
-/// - `.npmrc`: registry, `lockfile=false` and similar settings.
+/// One thing besides the project's own package.json that decides what an
+/// install resolves. It must be no newer than the lockfile, or the lockfile may
+/// no longer describe the next install.
+#[derive(Debug)]
+enum Input {
+    /// A file, and the name shown when it is the reason for a lock.
+    File(PathBuf, String),
+    /// Something names an input that cannot be read (a `pnpmfile=` with no
+    /// value, a malformed `patchedDependencies` entry, a patches dir that
+    /// cannot be walked). Counts as newer: when unsure, lock. The text says
+    /// what it was.
+    Unsure(String),
+}
+
+/// A config file is read only when it is a plain file of a sane size.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Most files looked at under a `patches/` dir; more is treated as unsure.
+const MAX_PATCH_FILES: usize = 10_000;
+
+/// The text of config file `path`: `Ok(None)` when it does not exist, `Err`
+/// when it exists but is a symlink, too big or unreadable (it is then also an
+/// input that `input_is_newer` refuses, but what it names stays unknown).
+fn read_config(path: &Path) -> Result<Option<String>, ()> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+        Ok(md) if md.is_file() && md.len() <= MAX_CONFIG_BYTES => {
+            fs::read_to_string(path).map(Some).map_err(|_| ())
+        }
+        Ok(_) => Err(()),
+    }
+}
+
+/// Values of `pnpmfile=` lines in an `.npmrc`. `Err` for an empty value.
+fn npmrc_pnpmfiles(text: &str) -> Vec<Result<String, ()>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == "pnpmfile")
+        .map(|(_, v)| {
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(v);
+            if v.is_empty() {
+                Err(())
+            } else {
+                Ok(v.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Top-level `pnpmfile: <path>` lines of a `pnpm-workspace.yaml`.
+fn workspace_pnpmfiles(text: &str) -> Vec<Result<String, ()>> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("pnpmfile:"))
+        .map(|v| lockfile::unquote(v).ok_or(()))
+        .collect()
+}
+
+/// Paths under a top-level `patchedDependencies:` of a `pnpm-workspace.yaml`:
+/// indent-2 `name: path` lines. A line of any other shape is an `Err`.
+fn workspace_patches(text: &str) -> Vec<Result<String, ()>> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            inside = false;
+            if let Some(rest) = line.strip_prefix("patchedDependencies:") {
+                // `{}` is an empty map; anything else inline is not understood.
+                match rest.trim() {
+                    "" => inside = true,
+                    "{}" => {}
+                    _ => out.push(Err(())),
+                }
+            }
+        } else if inside {
+            let path = (indent == 2)
+                .then(|| lockfile::split_key(&line[2..]))
+                .flatten()
+                .and_then(|(_, rest)| lockfile::unquote(rest));
+            out.push(path.ok_or(()));
+        }
+    }
+    out
+}
+
+/// Paths in `pnpm.patchedDependencies` of a package.json, resolved by the
+/// caller. `Err` when the file cannot be understood or an entry is not a
+/// string.
+fn manifest_patches(text: &str) -> Vec<Result<String, ()>> {
+    let Some(doc) = lockfile::parse_json(text) else {
+        return vec![Err(())];
+    };
+    let Some(patched) = doc.get("pnpm").and_then(|p| p.get("patchedDependencies")) else {
+        return Vec::new();
+    };
+    match patched.members() {
+        Some(members) => members
+            .iter()
+            .map(|(_, v)| v.as_str().map(str::to_string).ok_or(()))
+            .collect(),
+        None => vec![Err(())],
+    }
+}
+
+/// Every regular file under `dir`, without following symlinks. A symlinked or
+/// unreadable dir, or too many files, is `Unsure`.
+fn patch_dir_inputs(dir: &Path, out: &mut Vec<Input>) {
+    let Ok(md) = dir.symlink_metadata() else {
+        return; // no patches dir
+    };
+    if !md.is_dir() {
+        out.push(Input::Unsure("patches".to_string()));
+        return;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files = 0;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else {
+            out.push(Input::Unsure("patches/".to_string()));
+            return;
+        };
+        for e in rd.flatten() {
+            let Ok(t) = e.file_type() else {
+                out.push(Input::Unsure("patches/".to_string()));
+                return;
+            };
+            if t.is_dir() {
+                stack.push(e.path());
+                continue;
+            }
+            files += 1;
+            if files > MAX_PATCH_FILES {
+                out.push(Input::Unsure("patches/".to_string()));
+                return;
+            }
+            out.push(Input::File(e.path(), "patches/".to_string()));
+        }
+    }
+}
+
+/// The name of `p` for a message.
+fn file_label(p: &Path) -> String {
+    p.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// Files besides the project's own package.json that decide what an install
+/// resolves, for the lockfile `lock` serving `project`. Each must be no newer
+/// than the lockfile. A path may not exist; a missing file is not an input.
 ///
-/// Also checked, outside this list: the project's own `.npmrc`, and the
-/// lockfile dir's `package.json` for a workspace member (its `overrides` or
-/// `pnpm` keys apply to every member).
-const RESOLUTION_INPUTS: [&str; 3] = ["pnpm-workspace.yaml", ".pnpmfile.cjs", ".npmrc"];
+/// - any JS lockfile: `.npmrc` next to the lockfile and in the project;
+/// - only `pnpm-lock.yaml`:
+///   - `pnpm-workspace.yaml` (overrides, catalogs) and `.pnpmfile.cjs` (hooks)
+///     next to the lockfile, and `pnpm-workspace.yaml` in every ancestor up to
+///     the repo root, which still applies with `shared-workspace-lockfile=false`;
+///   - a pnpmfile at a custom path (`pnpmfile=` in an `.npmrc`, `pnpmfile:` in
+///     a workspace file);
+///   - patch files: everything under `patches/`, and the paths named by
+///     `patchedDependencies` in the workspace file or in package.json.
+fn resolution_inputs(project: &Path, lock: &Path) -> Vec<Input> {
+    let Some(base) = lock.parent() else {
+        return vec![Input::Unsure("the lockfile's dir".to_string())];
+    };
+    let mut out = Vec::new();
+    let mut npmrcs = vec![base.join(".npmrc")];
+    if project != base {
+        npmrcs.push(project.join(".npmrc"));
+    }
+    for p in &npmrcs {
+        out.push(Input::File(p.clone(), ".npmrc".to_string()));
+    }
+    if lock.file_name().is_none_or(|n| n != "pnpm-lock.yaml") {
+        return out;
+    }
+
+    // Workspace files: next to the lockfile, then each ancestor, with the stop
+    // rules of `find_up`: never at or above $HOME, and not past a repo root.
+    let home = home();
+    let mut workspaces = vec![base.join("pnpm-workspace.yaml")];
+    for d in base.ancestors() {
+        if home.as_deref().is_some_and(|h| h.starts_with(d)) {
+            break;
+        }
+        if d != base {
+            workspaces.push(d.join("pnpm-workspace.yaml"));
+        }
+        if d.join(".git").exists() {
+            break;
+        }
+    }
+    for w in &workspaces {
+        out.push(Input::File(w.clone(), "pnpm-workspace.yaml".to_string()));
+    }
+    out.push(Input::File(
+        base.join(".pnpmfile.cjs"),
+        ".pnpmfile.cjs".to_string(),
+    ));
+
+    // Paths named inside config files, each relative to the file naming it.
+    let mut named: Vec<(PathBuf, Result<String, ()>)> = Vec::new();
+    let mut add = |file: &Path,
+                   text: Result<Option<String>, ()>,
+                   find: &dyn Fn(&str) -> Vec<Result<String, ()>>| {
+        let dir = file.parent().unwrap_or(base).to_path_buf();
+        match text {
+            Err(()) => named.push((dir, Err(()))),
+            Ok(None) => {}
+            Ok(Some(t)) => named.extend(find(&t).into_iter().map(|r| (dir.clone(), r))),
+        }
+    };
+    for p in &npmrcs {
+        add(p, read_config(p), &npmrc_pnpmfiles);
+    }
+    for w in &workspaces {
+        let text = read_config(w);
+        add(w, text.clone(), &workspace_pnpmfiles);
+        add(w, text, &workspace_patches);
+    }
+    let manifest = base.join("package.json");
+    add(&manifest, read_config(&manifest), &manifest_patches);
+    for (dir, path) in named {
+        match path {
+            Ok(rel) => {
+                let p = dir.join(&rel);
+                let label = if p.starts_with(base.join("patches")) {
+                    "patches/".to_string()
+                } else {
+                    file_label(&p)
+                };
+                out.push(Input::File(p, label));
+            }
+            Err(()) => out.push(Input::Unsure(
+                "an unreadable pnpmfile or patch entry".to_string(),
+            )),
+        }
+    }
+    patch_dir_inputs(&base.join("patches"), &mut out);
+    out
+}
 
 /// Is `input` newer than `lock`, or impossible to judge? A missing file is
 /// not an input at all. A symlink or an unreadable file counts as newer: its
@@ -648,9 +887,52 @@ fn input_is_newer(input: &Path, lock: &Path) -> bool {
     }
 }
 
+/// The reason to lock because a resolution input is newer than `lock`.
+fn newer_input_reason(project: &Path, lock: &Path) -> Option<String> {
+    let because = |what: &str| {
+        format!(
+            "{} older than {what}, reinstall may change versions",
+            file_label(lock)
+        )
+    };
+    resolution_inputs(project, lock)
+        .iter()
+        .find_map(|i| match i {
+            Input::File(p, label) => input_is_newer(p, lock).then(|| because(label)),
+            Input::Unsure(what) => Some(because(what)),
+        })
+}
+
+/// The lock reason for `node_modules` of `project` given its lockfile.
+fn js_lock_reason(project: &Path, lock: &Path) -> Option<String> {
+    let manifest = project.join("package.json");
+    if let Some(r) = newer_input_reason(project, lock) {
+        return Some(r);
+    }
+    // The workspace root's package.json: `overrides`/`pnpm` keys and root
+    // dependencies apply to every member. Newer is fine while its own
+    // importer still matches (a version bump), and a root manifest that uses
+    // a bail key never matches.
+    if let Some(base) = lock.parent()
+        && project != base
+    {
+        let root = base.join("package.json");
+        if input_is_newer(&root, lock) && !lockfile_vouches(base, lock) {
+            return Some(format!(
+                "{} older than package.json (workspace root), reinstall may change versions",
+                file_label(lock)
+            ));
+        }
+    }
+    if lock_is_stale(&manifest, lock) && lockfile_vouches(project, lock) {
+        return None;
+    }
+    stale_reason(&manifest, lock)
+}
+
 /// Does the npm or pnpm lockfile `lock` record the same dependency specs as
-/// the `package.json` of `project`, with nothing else that feeds resolution
-/// changed since it was written? Any doubt (a symlink, a huge file, an
+/// the `package.json` of `project`? Other inputs are `resolution_inputs`, which
+/// the caller has already checked. Any doubt (a symlink, a huge file, an
 /// unreadable one, a project outside the lockfile's dir, a format that is not
 /// understood) answers `false`, which keeps the lock.
 fn lockfile_vouches(project: &Path, lock: &Path) -> bool {
@@ -670,19 +952,6 @@ fn lockfile_vouches(project: &Path, lock: &Path) -> bool {
             },
             _ => return false,
         }
-    }
-    let Some(base) = lock.parent() else {
-        return false;
-    };
-    let mut inputs: Vec<PathBuf> = RESOLUTION_INPUTS.iter().map(|n| base.join(n)).collect();
-    if !importer.is_empty() {
-        // Only its age matters: whatever the root manifest says, it was
-        // already an input when the lockfile was written if it is not newer.
-        inputs.push(base.join("package.json"));
-        inputs.push(project.join(".npmrc"));
-    }
-    if inputs.iter().any(|i| input_is_newer(i, lock)) {
-        return false;
     }
     let read = |p: &Path| {
         let md = p.symlink_metadata().ok()?;
@@ -783,18 +1052,9 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             }
         }
         (Category::Node | Category::Next | Category::Nest | Category::Laravel, "node_modules") => {
-            let manifest = project.join("package.json");
             match find_up(project, "package.json", &JS_LOCKS) {
                 None => Some("no lockfile, reinstall may change versions".to_string()),
-                // A lockfile older than the manifest still vouches for it when
-                // it records the same dependency specs (a version bump or a
-                // script edit does not make npm or pnpm rewrite it).
-                Some(lock)
-                    if lock_is_stale(&manifest, &lock) && lockfile_vouches(project, &lock) =>
-                {
-                    None
-                }
-                Some(lock) => stale_reason(&manifest, &lock),
+                Some(lock) => js_lock_reason(project, &lock),
             }
         }
         (Category::Laravel, "vendor") => {
@@ -2825,6 +3085,284 @@ mod tests {
         std::os::unix::fs::symlink(&real, root.join("pnpm-workspace.yaml")).unwrap();
         assert!(node_why(&web).unwrap().contains("pnpm-lock.yaml older"));
         fs::remove_file(root.join("pnpm-workspace.yaml")).unwrap();
+        assert!(node_why(&web).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A project whose lockfile is newer than its package.json, so the age
+    /// rule alone would not lock it. Returns the lockfile's mtime.
+    fn fresh_project(dir: &Path, lock_name: &str, lock: &str, manifest: &str) -> SystemTime {
+        layout(dir, &["node_modules/x/y.js"]);
+        fs::write(dir.join(lock_name), lock).unwrap();
+        fs::write(dir.join("package.json"), manifest).unwrap();
+        let t = SystemTime::now() - Duration::from_secs(48 * 3600);
+        set_mtime(&dir.join(lock_name), t);
+        set_mtime(&dir.join("package.json"), t - Duration::from_secs(3600));
+        t
+    }
+
+    /// Write `rel` under `dir` and set its mtime `delta` before (negative) or
+    /// after (positive) `t`.
+    fn input_at(dir: &Path, rel: &str, text: &str, t: SystemTime, newer: bool) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        let hour = Duration::from_secs(3600);
+        set_mtime(&path, if newer { t + hour } else { t - hour });
+    }
+
+    #[test]
+    fn a_newer_resolution_input_locks_by_name() {
+        let root = tmp("inputsrule");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let cases = [
+            ("pnpm-workspace.yaml", "catalog:\n  left-pad: ^1.3.0\n"),
+            (".pnpmfile.cjs", "module.exports = {}\n"),
+            (".npmrc", "lockfile=false\n"),
+        ];
+        for (name, text) in cases {
+            let dir = root.join(format!("pnpm{}", name.replace('.', "")));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            assert!(node_why(&dir).is_none(), "{name} absent");
+            input_at(&dir, name, text, t, false);
+            assert!(node_why(&dir).is_none(), "{name} older");
+            input_at(&dir, name, text, t, true);
+            let why = node_why(&dir).unwrap();
+            let want = format!("pnpm-lock.yaml older than {name}, reinstall may change versions");
+            assert_eq!(why, want);
+        }
+        // `.npmrc` counts for an npm lockfile too, and a member's own one.
+        let npm = root.join("npm");
+        let t = fresh_project(&npm, "package-lock.json", NPM_LOCK, &manifest);
+        input_at(&npm, ".npmrc", "x", t, true);
+        assert!(
+            node_why(&npm)
+                .unwrap()
+                .contains("package-lock.json older than .npmrc")
+        );
+        // pnpm's own files mean nothing to npm.
+        let npm2 = root.join("npm2");
+        let t = fresh_project(&npm2, "package-lock.json", NPM_LOCK, &manifest);
+        input_at(&npm2, "pnpm-workspace.yaml", "catalog:\n  a: 1\n", t, true);
+        input_at(&npm2, ".pnpmfile.cjs", "x", t, true);
+        input_at(&npm2, "patches/a.patch", "x", t, true);
+        assert!(node_why(&npm2).is_none());
+        // The lockfile is stale by age as well: the input is named first.
+        let both = root.join("both");
+        stale_project(
+            &both,
+            "pnpm-lock.yaml",
+            PNPM_LOCK,
+            &pkg("1.0.1", r#""left-pad": "^1.3.0""#),
+        );
+        let t = fs::metadata(both.join("pnpm-lock.yaml"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        input_at(&both, "pnpm-workspace.yaml", "x", t, true);
+        assert!(
+            node_why(&both)
+                .unwrap()
+                .contains("older than pnpm-workspace.yaml")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_parent_workspace_applies_up_to_the_repo_root() {
+        let root = tmp("parentws");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        // A member with its own lockfile (`shared-workspace-lockfile=false`).
+        let member = root.join("mono/apps/m");
+        let t = fresh_project(&member, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        assert!(node_why(&member).is_none());
+        input_at(
+            &root.join("mono"),
+            "pnpm-workspace.yaml",
+            "overrides:\n  a: 2\n",
+            t,
+            true,
+        );
+        assert!(
+            node_why(&member)
+                .unwrap()
+                .contains("older than pnpm-workspace.yaml")
+        );
+        input_at(
+            &root.join("mono"),
+            "pnpm-workspace.yaml",
+            "overrides:\n  a: 2\n",
+            t,
+            false,
+        );
+        assert!(node_why(&member).is_none());
+
+        // A repo root between the member and the workspace file stops the walk.
+        let inner = root.join("outer/repo/m");
+        let t = fresh_project(&inner, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        git_init(&root.join("outer/repo"));
+        input_at(
+            &root.join("outer"),
+            "pnpm-workspace.yaml",
+            "overrides:\n  a: 2\n",
+            t,
+            true,
+        );
+        assert!(node_why(&inner).is_none());
+        // At the repo root itself it still counts.
+        input_at(
+            &root.join("outer/repo"),
+            "pnpm-workspace.yaml",
+            "overrides:\n  a: 2\n",
+            t,
+            true,
+        );
+        assert!(node_why(&inner).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_custom_pnpmfile_is_an_input() {
+        let root = tmp("pnpmfile");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        for (cfg, text) in [
+            (".npmrc", "registry=x\npnpmfile=hooks/p.cjs\n"),
+            (".npmrc", "pnpmfile = \"hooks/p.cjs\"\n"),
+            ("pnpm-workspace.yaml", "pnpmfile: hooks/p.cjs\n"),
+            ("pnpm-workspace.yaml", "pnpmfile: 'hooks/p.cjs'\n"),
+        ] {
+            let dir = root.join(format!("{}-{}", cfg.trim_start_matches('.'), text.len()));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            // The config file itself is older than the lockfile.
+            input_at(&dir, cfg, text, t, false);
+            input_at(&dir, "hooks/p.cjs", "x", t, false);
+            assert!(node_why(&dir).is_none(), "{cfg} {text:?} older");
+            input_at(&dir, "hooks/p.cjs", "x", t, true);
+            let why = node_why(&dir).unwrap();
+            assert!(why.contains("older than p.cjs"), "{cfg} {text:?}: {why}");
+        }
+        // A value that names nothing cannot be checked: locked.
+        for (cfg, text) in [
+            (".npmrc", "pnpmfile=\n"),
+            ("pnpm-workspace.yaml", "pnpmfile:\n"),
+            ("pnpm-workspace.yaml", "pnpmfile: [a]\n"),
+        ] {
+            let dir = root.join(format!(
+                "bad-{}-{}",
+                cfg.trim_start_matches('.'),
+                text.len()
+            ));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, cfg, text, t, false);
+            assert!(node_why(&dir).is_some(), "{cfg} {text:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn patch_files_are_inputs() {
+        let root = tmp("patches");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let patched = |dir: &str, cfg: &str, text: &str, patch: &str| {
+            let dir = root.join(dir);
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, cfg, text, t, false);
+            if !patch.is_empty() {
+                input_at(&dir, patch, "x", t, false);
+            }
+            assert!(node_why(&dir).is_none(), "{dir:?} older");
+            if !patch.is_empty() {
+                input_at(&dir, patch, "x", t, true);
+            }
+            node_why(&dir)
+        };
+        // pnpm's default dir, even without any config naming it.
+        let dir = root.join("default");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(&dir, "patches/a@1.patch", "x", t, false);
+        assert!(node_why(&dir).is_none());
+        input_at(&dir, "patches/sub/b.patch", "x", t, true);
+        let why = node_why(&dir).unwrap();
+        assert!(why.contains("older than patches/,"), "{why}");
+        // Paths named by `patchedDependencies`, in both places.
+        let yaml = "patchedDependencies:\n  left-pad@1.3.0: custom/x.patch\n  '@s/x@1': \"custom/y.patch\"\n\nother: 1\n";
+        let why = patched("yaml", "pnpm-workspace.yaml", yaml, "custom/x.patch").unwrap();
+        assert!(why.contains("older than x.patch"), "{why}");
+        let json = r#"{"name":"app","version":"1.0.0","dependencies":{"left-pad":"^1.3.0"},"pnpm":{"patchedDependencies":{"left-pad@1.3.0":"custom/x.patch"}}}"#;
+        let dir = root.join("json");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, json);
+        input_at(&dir, "custom/x.patch", "x", t, false);
+        assert!(node_why(&dir).is_none());
+        input_at(&dir, "custom/x.patch", "x", t, true);
+        assert!(node_why(&dir).unwrap().contains("older than x.patch"));
+        // An entry that cannot be read locks, even with every file old.
+        for (name, text) in [
+            ("m1", "patchedDependencies:\n  - custom/x.patch\n"),
+            ("m2", "patchedDependencies:\n    a@1: custom/x.patch\n"),
+            ("m3", "patchedDependencies: custom/x.patch\n"),
+            ("m4", "patchedDependencies:\n  a@1:\n"),
+        ] {
+            let dir = root.join(name);
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, "pnpm-workspace.yaml", text, t, false);
+            assert!(node_why(&dir).is_some(), "{text:?}");
+        }
+        let dir = root.join("m5");
+        fresh_project(
+            &dir,
+            "pnpm-lock.yaml",
+            PNPM_LOCK,
+            r#"{"name":"app","version":"1.0.0","dependencies":{"left-pad":"^1.3.0"},"pnpm":{"patchedDependencies":{"a@1":3}}}"#,
+        );
+        assert!(node_why(&dir).is_some());
+        // A symlinked patches dir is not followed, and cannot be judged.
+        let dir = root.join("linkdir");
+        fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), dir.join("patches")).unwrap();
+        assert!(node_why(&dir).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_root_manifest_edit_locks_members_only_when_it_changes_resolution() {
+        let hour = Duration::from_secs(3600);
+        let root = tmp("rootbump");
+        let (web, old) = vouching_workspace(&root);
+        let set_root = |text: &str| {
+            fs::write(root.join("package.json"), text).unwrap();
+            set_mtime(&root.join("package.json"), old + hour);
+        };
+        // A version bump at the root: its importer still matches.
+        set_root(r#"{"name": "root", "version": "9.9.9"}"#);
+        assert!(node_why(&web).is_none());
+        // A new dependency at the root: the lockfile has no entry for it.
+        set_root(r#"{"name": "root", "dependencies": {"lodash": "^4"}}"#);
+        assert!(
+            node_why(&web)
+                .unwrap()
+                .contains("older than package.json (workspace root)")
+        );
+        // Bail keys at the root change resolution for every member.
+        for bail in [
+            r#"{"name": "root", "pnpm": {"overrides": {"a": "2"}}}"#,
+            r#"{"name": "root", "overrides": {"a": "2"}}"#,
+            r#"{"name": "root", "resolutions": {"a": "2"}}"#,
+            r#"{"name": "root", "workspaces": ["apps/*"]}"#,
+        ] {
+            set_root(bail);
+            assert!(node_why(&web).is_some(), "{bail}");
+        }
+        // A root that cannot be parsed.
+        set_root("{");
+        assert!(node_why(&web).is_some());
+        // Not newer: whatever it says was an input when the lock was written.
+        fs::write(
+            root.join("package.json"),
+            r#"{"name": "root", "pnpm": {"overrides": {"a": "2"}}}"#,
+        )
+        .unwrap();
+        set_mtime(&root.join("package.json"), old - hour);
         assert!(node_why(&web).is_none());
         fs::remove_dir_all(root).unwrap();
     }

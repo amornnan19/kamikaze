@@ -28,6 +28,10 @@ next build or install.** Anything else is shown as `(locked)`.
 - Never follow symlinks. Never delete global caches from the TUI (they are
   view only in `--list --global`).
 - Every new safety rule gets a test in `src/scan.rs` that proves it locks.
+- Any walk below a project (a grouped row such as `__pycache__`) must honour
+  the same boundaries as `scan()`: `always_skip`, `~/Library` under home, cargo
+  targets, nested repos and other categories' artifacts. It asks git about each
+  part from the part's own dir, not from the project.
 
 ## When you change something, update these too
 

@@ -154,8 +154,17 @@ pub fn is_cargo_target(dir: &Path) -> bool {
         && (dir.join("debug").is_dir() || dir.join("release").is_dir())
 }
 
+/// Every ecosystem a project dir belongs to. The JS/PHP family is one
+/// exclusive pick (Laravel > Next > Nest > Node); independent ecosystems are
+/// added next to it.
+pub fn project_categories(dir: &Path) -> Vec<Category> {
+    let mut cats = Vec::new();
+    cats.extend(js_php_category(dir));
+    cats
+}
+
 /// Which JS/PHP ecosystem a project dir belongs to, if any.
-pub fn project_category(dir: &Path) -> Option<Category> {
+fn js_php_category(dir: &Path) -> Option<Category> {
     if dir.join("artisan").is_file() && dir.join("composer.json").is_file() {
         return Some(Category::Laravel);
     }
@@ -192,12 +201,6 @@ fn always_skip(name: &str) -> bool {
     matches!(name, "node_modules" | ".next" | ".git" | ".Trash")
 }
 
-/// Names skipped only inside a JS/PHP project, where they are artifacts.
-/// Elsewhere a dir called `vendor` or `dist` may hold real projects.
-fn project_skip(name: &str) -> bool {
-    matches!(name, "vendor" | "dist" | "storage")
-}
-
 /// Artifacts touched this recently are probably in use by a running build
 /// or dev server, so deleting them now could break it.
 pub const IN_USE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -207,7 +210,7 @@ pub fn still_deletable(f: &Found) -> bool {
     let shape_ok = match f.category {
         Category::Rust => is_cargo_target(&f.path),
         cat => {
-            project_category(&f.project).is_some_and(|c| c == cat)
+            project_categories(&f.project).contains(&cat)
                 && artifacts(cat)
                     .iter()
                     .any(|(rel, _)| f.project.join(rel) == f.path)
@@ -344,23 +347,27 @@ fn is_bare(repo: &Path) -> bool {
 /// Why deleting this artifact would not be a clean, lossless rebuild.
 /// `None` means it is safe: the next build/install recreates it exactly.
 pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<String> {
-    let reason = match kind {
-        "target" if !project.join("Cargo.toml").is_file() => {
+    let reason = match (cat, kind) {
+        (Category::Rust, "target") if !project.join("Cargo.toml").is_file() => {
             if path.file_name().is_some_and(|n| n == "target") {
                 Some("no Cargo.toml, could not be rebuilt".to_string())
             } else {
                 Some("shared target dir, no Cargo.toml next to it".to_string())
             }
         }
-        "node_modules" => match find_up(project, "package.json", &JS_LOCKS) {
-            None => Some("no lockfile, reinstall may change versions".to_string()),
-            Some(lock) => stale_reason(&project.join("package.json"), &lock),
-        },
-        "vendor" => match find_up(project, "composer.json", &["composer.lock"]) {
-            None => Some("no composer.lock, reinstall may change versions".to_string()),
-            Some(lock) => stale_reason(&project.join("composer.json"), &lock),
-        },
-        "dist" if cat == Category::Nest && !project.join("src").is_dir() => {
+        (Category::Node | Category::Next | Category::Nest | Category::Laravel, "node_modules") => {
+            match find_up(project, "package.json", &JS_LOCKS) {
+                None => Some("no lockfile, reinstall may change versions".to_string()),
+                Some(lock) => stale_reason(&project.join("package.json"), &lock),
+            }
+        }
+        (Category::Laravel, "vendor") => {
+            match find_up(project, "composer.json", &["composer.lock"]) {
+                None => Some("no composer.lock, reinstall may change versions".to_string()),
+                Some(lock) => stale_reason(&project.join("composer.json"), &lock),
+            }
+        }
+        (Category::Nest, "dist") if !project.join("src").is_dir() => {
             Some("no src/ to rebuild dist from".to_string())
         }
         _ => None,
@@ -462,17 +469,23 @@ fn push(
 /// Find artifacts of the wanted categories below `root`.
 pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: &mut Seen) {
     let home = home();
+    // Paths already reported, so a dir claimed by two categories shows once.
+    let mut listed: HashSet<PathBuf> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        if let Some(cat) = project_category(&dir).filter(|c| want.contains(c)) {
+        // Artifact dirs of every detected category are never descended into,
+        // wanted or not: they hold dependencies, not projects.
+        let mut artifact_roots: Vec<&str> = Vec::new();
+        for cat in project_categories(&dir) {
             for (rel, kind) in artifacts(cat) {
+                artifact_roots.extend(rel.split('/').next());
                 let p = dir.join(rel);
-                if p.is_dir() && !p.is_symlink() {
+                if want.contains(&cat) && p.is_dir() && !p.is_symlink() && listed.insert(p.clone())
+                {
                     push(out, cat, kind, p, dir.clone());
                 }
             }
         }
-        let is_project = project_category(&dir).is_some();
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             if !e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -480,7 +493,7 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
             }
             let p = e.path();
             if is_cargo_target(&p) {
-                if want.contains(&Category::Rust) {
+                if want.contains(&Category::Rust) && listed.insert(p.clone()) {
                     let project = dir.clone();
                     push(out, Category::Rust, "target", p, project);
                 }
@@ -489,7 +502,7 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
             let name = e.file_name();
             if name
                 .to_str()
-                .is_some_and(|n| always_skip(n) || (is_project && project_skip(n)))
+                .is_some_and(|n| always_skip(n) || artifact_roots.contains(&n))
                 || (name == "Library" && Some(&dir) == home.as_ref())
             {
                 continue;

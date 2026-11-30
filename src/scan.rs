@@ -630,13 +630,13 @@ fn lock_is_stale(manifest: &Path, lock: &Path) -> bool {
 /// no longer describe the next install.
 #[derive(Debug)]
 enum Input {
-    /// A file, and the name shown when it is the reason for a lock. A `config`
-    /// file (`.npmrc`, a workspace file, a pnpmfile) can be settled by an
-    /// install of its own; a patch file never is.
+    /// A file, and the name shown when it is the reason for a lock. A file
+    /// that `settles` can be cleared by an install of its own (see
+    /// `settled_by_install` for which ones); the rest only by a newer lockfile.
     File {
         path: PathBuf,
         label: String,
-        config: bool,
+        settles: bool,
     },
     /// Something names an input that cannot be read (a `pnpmfile=` with no
     /// value, a malformed `patchedDependencies` entry, a patches dir that
@@ -781,7 +781,7 @@ fn patch_dir_inputs(dir: &Path, out: &mut Vec<Input>) {
             out.push(Input::File {
                 path: e.path(),
                 label: "patches/".to_string(),
-                config: false,
+                settles: false,
             });
         }
     }
@@ -851,22 +851,32 @@ struct Inputs {
     never_settled: bool,
 }
 
-/// The install marker the package manager writes into `node_modules` when it
-/// finishes: pnpm's `.modules.yaml`, npm's hidden lockfile. Yarn and bun have
-/// none. It is always the artifact's own: `pnpm install --filter` rewrites
-/// the workspace root's marker without installing every member.
+/// The install marker pnpm writes into `node_modules` when it finishes. It is
+/// always the artifact's own: `pnpm install --filter` rewrites the workspace
+/// root's marker without installing every member. npm's hidden lockfile is not
+/// used (see `settled_by_install`), and yarn and bun have no marker.
 fn install_marker(project: &Path, lock: &Path) -> Option<PathBuf> {
-    let nm = project.join("node_modules");
-    match lock.file_name()?.to_str()? {
-        "pnpm-lock.yaml" => Some(nm.join(".modules.yaml")),
-        "package-lock.json" | "npm-shrinkwrap.json" => Some(nm.join(".package-lock.json")),
-        _ => None,
-    }
+    (lock.file_name()? == "pnpm-lock.yaml").then(|| project.join("node_modules/.modules.yaml"))
 }
 
 /// Has an install finished since `input` was last edited? The marker must be
 /// a regular file (never a symlink) modified after `input`, which itself must
 /// be a regular file.
+///
+/// Only inputs that a normal install leaves the lockfile alone for are settled
+/// this way, because only then a newer lockfile cannot be expected:
+/// - `pnpm-workspace.yaml` and an `.npmrc` with a pnpm lockfile: pnpm rewrites
+///   the lockfile when `overrides` or a catalog change, and leaves it when a
+///   setting such as `onlyBuiltDependencies` does, so a finished install shows
+///   the edit was applied. (`lockfile=false` is excluded: pnpm then skips the
+///   lockfile and the marker proves nothing.)
+/// - a pnpmfile (`.pnpmfile.cjs`, `.mjs`, a custom path) is never settled:
+///   its checksum is recorded in the lockfile, so an install that applied it
+///   also rewrites the lockfile. A marker alone, as after `pnpm install
+///   --lockfile=false`, would hide a lockfile that still pins old versions.
+/// - an `.npmrc` with an npm lockfile is never settled: npm rewrites
+///   `package-lock.json` on every install, so a newer lockfile is the proof.
+/// - patch files and the workspace root `package.json` keep their own rules.
 fn settled_by_install(input: &Path, marker: Option<&Path>) -> bool {
     let regular = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
     let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -897,10 +907,11 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
             never_settled: true,
         };
     };
-    let config = |path: PathBuf, label: &str| Input::File {
+    let is_pnpm = lock.file_name().is_some_and(|n| n == "pnpm-lock.yaml");
+    let input = |path: PathBuf, label: &str, settles: bool| Input::File {
         path,
         label: label.to_string(),
-        config: true,
+        settles,
     };
     let mut out = Vec::new();
     let mut never_settled = false;
@@ -915,16 +926,16 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
             Ok(Some(text)) if npmrc_is_ignorable(&text) => {}
             Ok(Some(text)) => {
                 never_settled |= npmrc_sets_lockfile(&text);
-                out.push(config(p.clone(), ".npmrc"));
+                out.push(input(p.clone(), ".npmrc", is_pnpm));
             }
             // A symlink or an unreadable file: judged by `input_is_newer`.
             Err(()) => {
                 never_settled = true;
-                out.push(config(p.clone(), ".npmrc"));
+                out.push(input(p.clone(), ".npmrc", is_pnpm));
             }
         }
     }
-    if lock.file_name().is_none_or(|n| n != "pnpm-lock.yaml") {
+    if !is_pnpm {
         return Inputs {
             list: out,
             never_settled,
@@ -947,41 +958,40 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
         }
     }
     for w in &workspaces {
-        out.push(config(w.clone(), "pnpm-workspace.yaml"));
+        out.push(input(w.clone(), "pnpm-workspace.yaml", true));
     }
     // pnpm loads either spelling of the hook file.
     for hook in [".pnpmfile.cjs", ".pnpmfile.mjs"] {
-        out.push(config(base.join(hook), hook));
+        out.push(input(base.join(hook), hook, false));
     }
 
-    // Paths named inside config files, each relative to the file naming it.
-    // `config` is false for patch files, which no install marker settles.
-    let mut named: Vec<(PathBuf, Result<String, ()>, bool)> = Vec::new();
+    // Paths named inside config files, each relative to the file naming it:
+    // a custom pnpmfile or a patch file, neither settled by a marker.
+    let mut named: Vec<(PathBuf, Result<String, ()>)> = Vec::new();
     let mut add = |file: &Path,
                    text: Result<Option<String>, ()>,
-                   find: &dyn Fn(&str) -> Vec<Result<String, ()>>,
-                   config: bool| {
+                   find: &dyn Fn(&str) -> Vec<Result<String, ()>>| {
         let dir = file.parent().unwrap_or(base).to_path_buf();
         let before = named.len();
         match text {
-            Err(()) => named.push((dir, Err(()), config)),
+            Err(()) => named.push((dir, Err(()))),
             Ok(None) => {}
-            Ok(Some(t)) => named.extend(find(&t).into_iter().map(|r| (dir.clone(), r, config))),
+            Ok(Some(t)) => named.extend(find(&t).into_iter().map(|r| (dir.clone(), r))),
         }
         named.len() - before
     };
     for p in &npmrcs {
-        add(p, read_config(p), &npmrc_pnpmfiles, true);
+        add(p, read_config(p), &npmrc_pnpmfiles);
     }
     let mut patched = 0;
     for w in &workspaces {
         let text = read_config(w);
-        add(w, text.clone(), &workspace_pnpmfiles, true);
-        patched += add(w, text, &workspace_patches, false);
+        add(w, text.clone(), &workspace_pnpmfiles);
+        patched += add(w, text, &workspace_patches);
     }
     let manifest = base.join("package.json");
-    patched += add(&manifest, read_config(&manifest), &manifest_patches, false);
-    for (dir, path, is_config) in named {
+    patched += add(&manifest, read_config(&manifest), &manifest_patches);
+    for (dir, path) in named {
         match path {
             Ok(rel) => {
                 let p = dir.join(&rel);
@@ -994,7 +1004,7 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
                 out.push(Input::File {
                     path: p,
                     label,
-                    config: is_config,
+                    settles: false,
                 });
             }
             Err(()) => out.push(Input::Unsure(
@@ -1037,13 +1047,13 @@ fn newer_input_reason(project: &Path, lock: &Path) -> Option<String> {
         Input::File {
             path,
             label,
-            config,
+            settles,
         } => {
             let newer = input_is_newer(path, lock);
             // A config input an install has since processed is settled, unless
             // an `.npmrc` turns the lockfile off.
             let settled =
-                *config && !inputs.never_settled && settled_by_install(path, marker.as_deref());
+                *settles && !inputs.never_settled && settled_by_install(path, marker.as_deref());
             (newer && !settled).then(|| because(label))
         }
         Input::Unsure(what) => Some(because(what)),
@@ -3579,60 +3589,84 @@ mod tests {
         let root = tmp("settle");
         let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
         let hoist = "shamefully-hoist=true\n";
-        for (lock_name, lock, marker) in [
-            ("pnpm-lock.yaml", PNPM_LOCK, ".modules.yaml"),
-            ("package-lock.json", NPM_LOCK, ".package-lock.json"),
-        ] {
-            let dir = root.join(lock_name);
-            let t = fresh_project(&dir, lock_name, lock, &manifest);
-            // The input is 60 min past the lockfile.
-            input_at(&dir, ".npmrc", hoist, t, true);
-            assert!(
-                node_why(&dir).unwrap().contains("older than .npmrc"),
-                "{lock_name}"
-            );
-            // An install that finished before the edit settles nothing.
-            marker_at(&dir, marker, t, 30);
-            assert!(node_why(&dir).is_some(), "{lock_name} older marker");
-            // One that finished after it does.
-            marker_at(&dir, marker, t, 90);
-            assert!(node_why(&dir).is_none(), "{lock_name} newer marker");
-            // The other lockfile's marker is no marker.
-            fs::remove_file(dir.join("node_modules").join(marker)).unwrap();
-            let other = if marker == ".modules.yaml" {
-                ".package-lock.json"
-            } else {
-                ".modules.yaml"
-            };
-            marker_at(&dir, other, t, 90);
-            assert!(node_why(&dir).is_some(), "{lock_name} wrong marker");
-        }
-        // pnpm's own config inputs settle the same way.
+        // pnpm: an `.npmrc` edit is settled by an install of the artifact.
+        let dir = root.join("pnpm-npmrc");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        // The input is 60 min past the lockfile.
+        input_at(&dir, ".npmrc", hoist, t, true);
+        assert!(node_why(&dir).unwrap().contains("older than .npmrc"));
+        // An install that finished before the edit settles nothing.
+        marker_at(&dir, ".modules.yaml", t, 30);
+        assert!(node_why(&dir).is_some(), "older marker");
+        // One that finished after it does.
+        marker_at(&dir, ".modules.yaml", t, 90);
+        assert!(node_why(&dir).is_none(), "newer marker");
+        // npm's marker is no marker for a pnpm lockfile.
+        fs::remove_file(dir.join("node_modules/.modules.yaml")).unwrap();
+        marker_at(&dir, ".package-lock.json", t, 90);
+        assert!(node_why(&dir).is_some(), "wrong marker");
+
+        // pnpm-workspace.yaml settles the same way.
+        let dir = root.join("pnpm-workspace");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(
+            &dir,
+            "pnpm-workspace.yaml",
+            "onlyBuiltDependencies:\n  - a\n",
+            t,
+            true,
+        );
+        assert!(
+            node_why(&dir)
+                .unwrap()
+                .contains("older than pnpm-workspace.yaml")
+        );
+        marker_at(&dir, ".modules.yaml", t, 90);
+        assert!(node_why(&dir).is_none());
+
+        // A pnpmfile is never settled: pnpm rewrites the lockfile when it
+        // applies one, so only a newer lockfile clears it.
         for (name, text) in [
-            ("pnpm-workspace.yaml", "catalog:\n  left-pad: ^1.3.0\n"),
             (".pnpmfile.cjs", "module.exports = {}\n"),
             (".pnpmfile.mjs", "export default {}\n"),
         ] {
             let dir = root.join(format!("pnpm{}", name.replace('.', "")));
             let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
             input_at(&dir, name, text, t, true);
+            marker_at(&dir, ".modules.yaml", t, 90);
             assert!(
                 node_why(&dir)
                     .unwrap()
                     .contains(&format!("older than {name}")),
-                "{name}"
+                "{name} stays locked"
             );
-            marker_at(&dir, ".modules.yaml", t, 90);
-            assert!(node_why(&dir).is_none(), "{name} settled");
         }
-        // So does a custom pnpmfile and its config file.
-        let dir = root.join("custom");
-        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
-        input_at(&dir, ".npmrc", "pnpmfile=hooks/p.cjs\n", t, false);
-        input_at(&dir, "hooks/p.cjs", "x", t, true);
-        assert!(node_why(&dir).is_some());
-        marker_at(&dir, ".modules.yaml", t, 90);
-        assert!(node_why(&dir).is_none());
+        // Nor is a custom pnpmfile, however it is named.
+        for (cfg, text) in [
+            (".npmrc", "pnpmfile=hooks/p.cjs\n"),
+            ("pnpm-workspace.yaml", "pnpmfile: hooks/p.cjs\n"),
+        ] {
+            let dir = root.join(format!("custom{}", cfg.len()));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, cfg, text, t, false);
+            input_at(&dir, "hooks/p.cjs", "x", t, true);
+            marker_at(&dir, ".modules.yaml", t, 90);
+            assert!(
+                node_why(&dir).unwrap().contains("older than p.cjs"),
+                "{cfg}"
+            );
+        }
+        // And an `.npmrc` with an npm lockfile: npm rewrites package-lock.json
+        // on every install, so its marker proves nothing the lockfile would not.
+        let dir = root.join("npm");
+        let t = fresh_project(&dir, "package-lock.json", NPM_LOCK, &manifest);
+        input_at(&dir, ".npmrc", hoist, t, true);
+        marker_at(&dir, ".package-lock.json", t, 90);
+        assert!(
+            node_why(&dir)
+                .unwrap()
+                .contains("package-lock.json older than .npmrc")
+        );
         // Yarn and bun write no marker, so a config edit keeps the lock.
         let dir = root.join("yarn");
         let t = fresh_project(&dir, "yarn.lock", "", &manifest);

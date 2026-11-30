@@ -38,11 +38,12 @@ restore puts back exactly. Anything else shows as
   TLS settings), and for pnpm `pnpm-workspace.yaml` (here or in a parent
   workspace), `.pnpmfile.cjs`/`.mjs` or a custom pnpmfile, patch files (the
   `patches/` dir counts once something is patched), and the workspace root
-  `package.json` when its dependency ranges changed. A config file counts as
-  handled once that folder's own install marker (`node_modules/.modules.yaml`
-  for pnpm, `.package-lock.json` for npm) is newer than it, unless an `.npmrc`
-  sets `lockfile`; patch files and the root `package.json` always need a newer
-  lockfile
+  `package.json` when its dependency ranges changed. With pnpm, an edit to
+  `pnpm-workspace.yaml` or `.npmrc` counts as handled once that folder's own
+  `node_modules/.modules.yaml` is newer than it, unless an `.npmrc` sets
+  `lockfile`. Pnpmfiles, patch files, the root `package.json` and any `.npmrc`
+  with an npm lockfile always need a newer lockfile, because an install that
+  applies them rewrites it
 - a Rust `target/` with no `Cargo.toml`, which could not be rebuilt
 - a NestJS `dist/` with no `src/` to rebuild it from
 - a folder that changed in the last 10 minutes, which a dev server or build

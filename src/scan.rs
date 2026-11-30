@@ -542,23 +542,47 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
         (Category::Apple, "swiftpm") => &["checkouts", "repositories"],
         _ => &[],
     };
-    if contains_git(path, skip) {
-        return Some("contains a git repo, its local commits would be lost".into());
+    match contains_git(path, skip) {
+        GitInside::Found => {
+            return Some("contains a git repo, its local commits would be lost".into());
+        }
+        GitInside::Unreadable => {
+            return Some("part of it cannot be read, cannot check it".into());
+        }
+        GitInside::Absent => {}
     }
     None
+}
+
+/// What a search for `.git` under a dir turned up.
+#[derive(Debug, PartialEq, Eq)]
+enum GitInside {
+    Found,
+    Absent,
+    /// Some part could not be read, so a `.git` there cannot be ruled out.
+    Unreadable,
 }
 
 /// Is there a `.git` (dir, file or symlink) anywhere under `dir`? A repo
 /// inside an artifact (e.g. `composer install --prefer-source`) can hold
 /// local commits that no reinstall brings back. Symlinks are not followed.
-/// Subdirs of `dir` itself named in `skip` are not searched.
-fn contains_git(dir: &Path, skip: &[&str]) -> bool {
+/// Subdirs of `dir` itself named in `skip` are not searched. A found repo wins
+/// over an unreadable part.
+fn contains_git(dir: &Path, skip: &[&str]) -> GitInside {
+    let mut unreadable = false;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
+        let Ok(rd) = fs::read_dir(&d) else {
+            unreadable = true;
+            continue;
+        };
+        for e in rd {
+            let Ok(e) = e else {
+                unreadable = true;
+                continue;
+            };
             if e.file_name() == ".git" {
-                return true;
+                return GitInside::Found;
             }
             let skipped = d == dir && skip.iter().any(|n| e.file_name() == *n);
             if !skipped && e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -566,7 +590,11 @@ fn contains_git(dir: &Path, skip: &[&str]) -> bool {
             }
         }
     }
-    false
+    if unreadable {
+        GitInside::Unreadable
+    } else {
+        GitInside::Absent
+    }
 }
 
 /// Why `obj/` could not be restored exactly: neither `packages.lock.json` nor
@@ -1765,6 +1793,36 @@ mod tests {
         // The skip is for `.build/checkouts` only, not any nested `checkouts`.
         layout(&root, &["p/.build/debug/checkouts/dep/.git/HEAD"]);
         assert!(why().unwrap().contains("contains a git repo"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_part_of_an_artifact_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("unread");
+        layout(
+            &root,
+            &[
+                "p/package.json",
+                "p/package-lock.json",
+                "p/node_modules/a/x",
+                "p/node_modules/b/x",
+            ],
+        );
+        let p = root.join("p");
+        let nm = p.join("node_modules");
+        let why = || safety(Category::Node, "node_modules", &p, &nm);
+        assert!(why().is_none());
+        let sub = nm.join("b");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read anything, so there is nothing to test there.
+        if fs::read_dir(&sub).is_err() {
+            assert!(why().unwrap().contains("cannot be read"));
+            // A repo that is found still wins over the unreadable part.
+            layout(&root, &["p/node_modules/a/.git/HEAD"]);
+            assert!(why().unwrap().contains("contains a git repo"));
+        }
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

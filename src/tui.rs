@@ -256,7 +256,14 @@ impl App {
         self.roots
             .iter()
             .find_map(|r| p.strip_prefix(r).ok())
-            .filter(|r| !r.as_os_str().is_empty())
+            // A project that is the scan root itself shows its folder name.
+            .map(|r| {
+                if r.as_os_str().is_empty() {
+                    p.file_name().map_or(p, Path::new)
+                } else {
+                    r
+                }
+            })
             .unwrap_or(p)
     }
 }

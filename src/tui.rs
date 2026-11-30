@@ -355,8 +355,8 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 KeyCode::Char('p') => app.open_setup(false),
                 KeyCode::Down | KeyCode::Char('j') => app.picker.select_next(),
                 KeyCode::Up | KeyCode::Char('k') => app.picker.select_previous(),
-                KeyCode::Char(c @ '1'..='6') => {
-                    app.picker.select(Some(c as usize - '1' as usize));
+                KeyCode::Char(c) if quick_index(c).is_some() => {
+                    app.picker.select(quick_index(c));
                     app.start_scan(app.picked());
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => app.start_scan(app.picked()),
@@ -447,7 +447,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         head.push(Line::from(" What do you want to scan?"));
         f.render_widget(Paragraph::new(head), header);
         draw_picker(f, app, body);
-        let keys = " ↑↓/jk move  enter scan  1-6 quick pick  p change folder  q quit";
+        let keys = " ↑↓/jk move  enter scan  1-9,0 quick pick  p change folder  q quit";
         let foot = vec![
             Line::from(keys.dark_gray()),
             Line::from(Span::from(format!(" {}", app.status)).green()),
@@ -559,15 +559,35 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
     f.render_stateful_widget(list, area, &mut app.setup);
 }
 
+/// Picker row for a quick key: `1` is All, `2`-`9` the next eight rows and
+/// `0` the tenth. Rows past the tenth have no key.
+fn quick_index(c: char) -> Option<usize> {
+    let i = match c {
+        '1'..='9' => c as usize - '1' as usize,
+        '0' => 9,
+        _ => return None,
+    };
+    (i <= Category::ALL.len()).then_some(i)
+}
+
+/// The key shown beside picker row `i`, blank past the tenth row.
+fn quick_key(i: usize) -> String {
+    match i {
+        0..=8 => (i + 1).to_string(),
+        9 => "0".into(),
+        _ => " ".into(),
+    }
+}
+
 fn draw_picker(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
     let mut items = vec![ListItem::new(Line::from(vec![
-        " 1  ".dark_gray(),
+        format!(" {}  ", quick_key(0)).dark_gray(),
         format!("{:<10}", "All").bold(),
         "every category below".dark_gray(),
     ]))];
     items.extend(Category::ALL.iter().enumerate().map(|(i, c)| {
         ListItem::new(Line::from(vec![
-            format!(" {}  ", i + 2).dark_gray(),
+            format!(" {}  ", quick_key(i + 1)).dark_gray(),
             format!("{:<10}", c.label()).bold(),
             c.describe().dark_gray(),
         ]))
@@ -576,7 +596,10 @@ fn draw_picker(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
         .block(Block::bordered().title(" Category "))
         .highlight_style(HIGHLIGHT)
         .highlight_symbol("> ");
-    let area = area.centered(Constraint::Length(76), Constraint::Length(8));
+    let area = area.centered(
+        Constraint::Length(76),
+        Constraint::Length(Category::ALL.len() as u16 + 3),
+    );
     f.render_stateful_widget(list, area, &mut app.picker);
 }
 

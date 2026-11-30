@@ -1,6 +1,7 @@
 //! Interactive TUI: pick a category, browse build/dependency dirs, delete some.
 
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use ratatui::widgets::{
 };
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::config;
 use crate::scan::{self, Category, Found};
 
 const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
@@ -25,7 +27,19 @@ const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
 /// coloured spans in the row do not turn into patchy backgrounds.
 const HIGHLIGHT: Style = Style::new().fg(Color::Black).bg(Color::Blue);
 
+/// How the TUI opens.
+pub enum Start {
+    /// Nothing configured yet: ask which folder to scan first.
+    Setup,
+    Ready(Vec<PathBuf>),
+}
+
 enum Mode {
+    /// Choosing the default folder. `first` means there is no folder yet,
+    /// so Esc quits instead of going back.
+    Setup {
+        first: bool,
+    },
     Pick,
     Scanning(Receiver<Vec<Found>>),
     Browse,
@@ -34,6 +48,13 @@ enum Mode {
 
 struct App {
     roots: Vec<PathBuf>,
+    /// Categories passed with `-c`, applied once a folder is known.
+    preset: Option<Vec<Category>>,
+    /// Folder choices on the setup screen; a last row lets you type one.
+    options: Vec<PathBuf>,
+    setup: ListState,
+    /// Text being typed on the setup screen, if the input is open.
+    typing: Option<String>,
     /// Picker index: 0 = All, then `Category::ALL[i - 1]`.
     picker: ListState,
     /// Categories of the current scan.
@@ -47,9 +68,13 @@ struct App {
 }
 
 impl App {
-    fn new(roots: Vec<PathBuf>, preset: Option<Vec<Category>>) -> Self {
+    fn new(start: Start, preset: Option<Vec<Category>>) -> Self {
         let mut app = Self {
-            roots,
+            roots: vec![],
+            preset,
+            options: vec![],
+            setup: ListState::default().with_selected(Some(0)),
+            typing: None,
             picker: ListState::default().with_selected(Some(0)),
             want: vec![],
             items: vec![],
@@ -59,10 +84,52 @@ impl App {
             status: String::new(),
             tick: 0,
         };
-        if let Some(cats) = preset {
-            app.start_scan(cats);
+        match start {
+            Start::Setup => app.open_setup(true),
+            Start::Ready(roots) => {
+                app.roots = roots;
+                app.after_roots();
+            }
         }
         app
+    }
+
+    /// Once the folders are known: scan right away with `-c`, else pick.
+    fn after_roots(&mut self) {
+        match self.preset.clone() {
+            Some(cats) => self.start_scan(cats),
+            None => self.mode = Mode::Pick,
+        }
+    }
+
+    fn open_setup(&mut self, first: bool) {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.options = config::suggestions(&cwd);
+        // Start on the folder already in use, if it is one of the choices.
+        let current = self
+            .roots
+            .first()
+            .and_then(|r| self.options.iter().position(|o| o == r));
+        self.setup.select(Some(current.unwrap_or(0)));
+        self.typing = None;
+        self.mode = Mode::Setup { first };
+    }
+
+    /// Validate, save and switch to `path`.
+    fn choose_folder(&mut self, path: &Path) {
+        let Some(dir) = path.canonicalize().ok().filter(|p| p.is_dir()) else {
+            self.status = format!("Not a folder: {}", scan::show(path));
+            return;
+        };
+        self.status = match config::save(std::slice::from_ref(&dir)) {
+            Ok(_) => format!("Default folder saved: {}", scan::show(&dir)),
+            Err(e) => format!("Using {} for now, could not save: {e}", scan::show(&dir)),
+        };
+        self.roots = vec![dir];
+        self.typing = None;
+        self.items.clear();
+        self.marked.clear();
+        self.after_roots();
     }
 
     fn picked(&self) -> Vec<Category> {
@@ -202,9 +269,9 @@ fn delete_artifact(f: &Found) -> io::Result<()> {
     fs::remove_dir_all(&f.path)
 }
 
-pub fn run(roots: Vec<PathBuf>, preset: Option<Vec<Category>>) -> io::Result<()> {
+pub fn run(start: Start, preset: Option<Vec<Category>>) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, App::new(roots, preset));
+    let result = event_loop(&mut terminal, App::new(start, preset));
     ratatui::restore();
     result
 }
@@ -234,8 +301,51 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             return Ok(());
         }
         match app.mode {
+            Mode::Setup { first } => {
+                if let Some(text) = app.typing.as_mut() {
+                    match key.code {
+                        KeyCode::Enter => {
+                            let path = config::expand(text.trim());
+                            app.choose_folder(&path);
+                        }
+                        KeyCode::Esc => app.typing = None,
+                        KeyCode::Backspace => {
+                            text.pop();
+                        }
+                        KeyCode::Char(c) => text.push(c),
+                        _ => {}
+                    }
+                    continue;
+                }
+                let typing_row = app.options.len();
+                match key.code {
+                    KeyCode::Char('q') => return Ok(()),
+                    KeyCode::Esc if first => return Ok(()),
+                    KeyCode::Esc => app.mode = Mode::Pick,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let i = app.setup.selected().unwrap_or(0);
+                        app.setup.select(Some((i + 1).min(typing_row)));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => app.setup.select_previous(),
+                    KeyCode::Char('/' | '~') => {
+                        app.setup.select(Some(typing_row));
+                        app.typing = Some("~/".into());
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        match app.setup.selected().unwrap_or(0) {
+                            i if i < typing_row => {
+                                let path = app.options[i].clone();
+                                app.choose_folder(&path);
+                            }
+                            _ => app.typing = Some("~/".into()),
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Mode::Pick => match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('p') => app.open_setup(false),
                 KeyCode::Down | KeyCode::Char('j') => app.picker.select_next(),
                 KeyCode::Up | KeyCode::Char('k') => app.picker.select_previous(),
                 KeyCode::Char(c @ '1'..='6') => {
@@ -252,6 +362,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             }
             Mode::Browse => match key.code {
                 KeyCode::Char('q') => return Ok(()),
+                KeyCode::Char('p') => app.open_setup(false),
                 KeyCode::Esc | KeyCode::Char('c') => app.mode = Mode::Pick,
                 KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
                 KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
@@ -303,12 +414,38 @@ fn draw(f: &mut Frame, app: &mut App) {
         format!("  {roots}").into(),
     ])];
 
+    if let Mode::Setup { first } = app.mode {
+        head.push(Line::from(if first {
+            " Welcome! Which folder holds your projects? You can change it later with p."
+        } else {
+            " Change the default folder to scan"
+        }));
+        f.render_widget(Paragraph::new(head), header);
+        draw_setup(f, app, body);
+        let back = if first { "esc quit" } else { "esc back" };
+        let keys = if app.typing.is_some() {
+            " type a path  enter save  esc cancel".to_string()
+        } else {
+            format!(" ↑↓/jk move  enter choose  / type a path  {back}")
+        };
+        let foot = vec![
+            Line::from(keys.dark_gray()),
+            Line::from(Span::from(format!(" {}", app.status)).green()),
+        ];
+        f.render_widget(Paragraph::new(foot), footer);
+        return;
+    }
+
     if let Mode::Pick = app.mode {
         head.push(Line::from(" What do you want to scan?"));
         f.render_widget(Paragraph::new(head), header);
         draw_picker(f, app, body);
-        let keys = " ↑↓/jk move  enter scan  1-6 quick pick  q quit";
-        f.render_widget(Paragraph::new(Line::from(keys.dark_gray())), footer);
+        let keys = " ↑↓/jk move  enter scan  1-6 quick pick  p change folder  q quit";
+        let foot = vec![
+            Line::from(keys.dark_gray()),
+            Line::from(Span::from(format!(" {}", app.status)).green()),
+        ];
+        f.render_widget(Paragraph::new(foot), footer);
         return;
     }
 
@@ -375,6 +512,45 @@ fn draw(f: &mut Frame, app: &mut App) {
             area,
         );
     }
+}
+
+fn draw_setup(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    let home = scan::home();
+    let tilde = |p: &Path| match home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", scan::show(rest)),
+        None => scan::show(p),
+    };
+    let mut items: Vec<ListItem> = app
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let hint = if i == 0 { "current folder" } else { "" };
+            let used = if app.roots.first() == Some(p) {
+                "in use"
+            } else {
+                ""
+            };
+            ListItem::new(Line::from(vec![
+                format!(" {:<44}", tilde(p)).bold(),
+                [hint, used].join(" ").trim().to_string().dark_gray(),
+            ]))
+        })
+        .collect();
+    let typed = match &app.typing {
+        Some(t) => Line::from(vec![" ".into(), t.clone().into(), "█".into()]),
+        None => Line::from(" Type a path...".italic()),
+    };
+    items.push(ListItem::new(typed));
+    #[allow(clippy::cast_possible_truncation)]
+    let height = (items.len() as u16 + 2).min(area.height);
+    let list = List::new(items)
+        .block(Block::bordered().title(" Folder to scan "))
+        .highlight_style(HIGHLIGHT)
+        .highlight_symbol("> ");
+    let area = area.centered(Constraint::Length(76), Constraint::Length(height));
+    f.render_stateful_widget(list, area, &mut app.setup);
 }
 
 fn draw_picker(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {

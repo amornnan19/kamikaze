@@ -45,17 +45,24 @@ make install        # installs to ~/.local/bin/kamikaze
 
 ## Use
 
+On the first run kamikaze asks which folder holds your projects, offering the
+current folder and common places like `~/code` or `~/projects`, or one you type.
+It remembers the choice. To change it later:
+
 ```bash
-kamikaze                      # scan the current directory
-kamikaze ~/code ~/work        # scan other folders
-kamikaze --save ~/code ~/work # make those the default from now on
+kamikaze --save ~/code ~/work # new default folders
+kamikaze --where              # show the default folders
+kamikaze --reset              # forget them, the next run asks again
+```
+
+or press `p` inside the TUI. A path given on the command line, or in
+`KAMIKAZE_PATH` (colon separated), is used instead of the saved one.
+
+```bash
+kamikaze ~/code               # scan another folder just this once
 kamikaze -c next,laravel      # skip the category picker
 kamikaze --list --global      # text report, including ~/.cargo, ~/.npm and composer caches
 ```
-
-With no folder given, kamikaze scans, in order of preference: the folders in
-`KAMIKAZE_PATH` (colon separated), the ones saved with `--save` (kept in
-`~/.config/kamikaze/paths`), or the current directory.
 
 Pick a category first, **All** is the default:
 
@@ -70,6 +77,7 @@ Pick a category first, **All** is the default:
 | `d` | delete marked rows, after a `y` confirmation |
 | `s` | rescan |
 | `c` | back to the category picker |
+| `p` | change the default folder |
 | `q` / `Ctrl-C` | quit |
 
 ## Develop

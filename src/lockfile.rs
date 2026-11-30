@@ -436,6 +436,245 @@ pub fn pnpm_specs(lock: &str, importer: &str) -> Option<Specs> {
     found.then_some(specs)
 }
 
+/// The catalogs and overrides a pnpm lockfile or workspace file defines: the
+/// part of its settings that decides which versions are resolved.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PnpmResolution {
+    /// catalog name -> package name -> spec.
+    catalogs: BTreeMap<String, BTreeMap<String, String>>,
+    /// override key -> value.
+    overrides: BTreeMap<String, String>,
+}
+
+/// Top-level `pnpm-workspace.yaml` keys whose effect is fully recorded in the
+/// lockfile (`catalog`, `catalogs`, `overrides`), or that do not change what is
+/// resolved: `packages` globs, build permissions, and `patchedDependencies`
+/// (the patch files are watched as inputs of their own). Any other key
+/// (`packageExtensions`, `peerDependencyRules`, ...) may change resolution
+/// without the lockfile saying so, so a file using one is never settled.
+const SETTLE_KEYS: &[&str] = &[
+    "packages",
+    "catalog",
+    "catalogs",
+    "overrides",
+    "onlyBuiltDependencies",
+    "neverBuiltDependencies",
+    "ignoredBuiltDependencies",
+    "patchedDependencies",
+];
+
+/// Read `catalogs:` and `overrides:` out of a pnpm lockfile (`lockfileVersion`
+/// 6.x or 9.x): `catalogs: <catalog>: <name>: specifier: <spec>` (the version
+/// lines are skipped) and `overrides: <key>: <value>`. A missing section is
+/// empty. `None` on any layout this line reader does not know.
+pub fn pnpm_lock_resolution(lock: &str) -> Option<PnpmResolution> {
+    let lines = lock.lines().map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let version = lines
+        .clone()
+        .find_map(|l| l.strip_prefix("lockfileVersion:"))?;
+    let version = unquote(version.trim())?;
+    if !(version.starts_with("6.") || version.starts_with("9.")) {
+        return None;
+    }
+    let mut out = PnpmResolution::default();
+    let mut section = "";
+    // The catalog and dependency being read inside `catalogs:`.
+    let mut catalog: Option<String> = None;
+    let mut dep: Option<String> = None;
+    let mut spec_seen = false;
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            if dep.take().is_some() && !spec_seen {
+                return None;
+            }
+            let (key, rest) = split_key(line)?;
+            match key.as_str() {
+                "catalogs" | "overrides" => {
+                    // `{}` is an empty map; anything else inline is unknown.
+                    if !(rest.is_empty() || rest == "{}") {
+                        return None;
+                    }
+                    section = if key == "catalogs" {
+                        "catalogs"
+                    } else {
+                        "overrides"
+                    };
+                    if rest == "{}" {
+                        section = "";
+                    }
+                }
+                _ => section = "",
+            }
+            continue;
+        }
+        if section.is_empty() {
+            continue;
+        }
+        if line.contains('\t') || line.trim_start().starts_with('#') {
+            return None;
+        }
+        let (key, rest) = split_key(&line[indent..])?;
+        match (section, indent) {
+            ("overrides", 2) => {
+                let value = unquote(rest)?;
+                if out.overrides.insert(key, value).is_some() {
+                    return None;
+                }
+            }
+            ("catalogs", 2) => {
+                if dep.take().is_some() && !spec_seen {
+                    return None;
+                }
+                if !rest.is_empty() {
+                    return None;
+                }
+                catalog = Some(key);
+            }
+            ("catalogs", 4) => {
+                if dep.take().is_some() && !spec_seen {
+                    return None;
+                }
+                if !rest.is_empty() {
+                    return None;
+                }
+                catalog.as_ref()?;
+                dep = Some(key);
+                spec_seen = false;
+            }
+            ("catalogs", 6) => {
+                dep.as_ref()?;
+                match key.as_str() {
+                    "specifier" => {
+                        if spec_seen {
+                            return None;
+                        }
+                        spec_seen = true;
+                        let spec = unquote(rest)?;
+                        let entry = out.catalogs.entry(catalog.clone()?).or_default();
+                        if entry.insert(dep.clone()?, spec).is_some() {
+                            return None;
+                        }
+                    }
+                    "version" => {
+                        unquote(rest)?;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    if dep.is_some() && !spec_seen {
+        return None;
+    }
+    Some(out)
+}
+
+/// The same read from `pnpm-workspace.yaml`: top-level `catalog:` (catalog
+/// `default`), `catalogs:` and `overrides:`. `None` when the file uses a tab,
+/// flow style, anchors or aliases, block scalars or an unexpected indent in
+/// those sections, repeats a key, or has any top-level key outside
+/// `SETTLE_KEYS`. Full-line comments are ignored.
+pub fn pnpm_workspace_resolution(yaml: &str) -> Option<PnpmResolution> {
+    let mut out = PnpmResolution::default();
+    let mut section = "";
+    let mut catalog: Option<String> = None;
+    let mut seen_top: Vec<String> = Vec::new();
+    for line in yaml.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)) {
+        if line.contains('\t') {
+            return None;
+        }
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            // A list item at the top level belongs to a key above it.
+            if line.starts_with("- ") {
+                continue;
+            }
+            let (key, rest) = split_key(line)?;
+            if !SETTLE_KEYS.contains(&key.as_str()) || seen_top.contains(&key) {
+                return None;
+            }
+            seen_top.push(key.clone());
+            section = "";
+            if matches!(key.as_str(), "catalog" | "catalogs" | "overrides") {
+                // `{}` is an empty map; any other inline value is flow style.
+                match rest {
+                    "" => {
+                        section = match key.as_str() {
+                            "catalog" => "catalog",
+                            "catalogs" => "catalogs",
+                            _ => "overrides",
+                        }
+                    }
+                    "{}" => {}
+                    _ => return None,
+                }
+            }
+            catalog = None;
+            continue;
+        }
+        // Lines under keys that are not parsed (globs, build permissions,
+        // patches) cannot change what is resolved.
+        if section.is_empty() {
+            continue;
+        }
+        let (key, rest) = split_key(&line[indent..])?;
+        match (section, indent) {
+            ("overrides", 2) => {
+                if out.overrides.insert(key, unquote(rest)?).is_some() {
+                    return None;
+                }
+            }
+            ("catalog", 2) => {
+                let entry = out.catalogs.entry("default".to_string()).or_default();
+                if entry.insert(key, unquote(rest)?).is_some() {
+                    return None;
+                }
+            }
+            ("catalogs", 2) => {
+                if !rest.is_empty() {
+                    return None;
+                }
+                catalog = Some(key);
+            }
+            ("catalogs", 4) => {
+                let entry = out.catalogs.entry(catalog.clone()?).or_default();
+                if entry.insert(key, unquote(rest)?).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    // `catalog:` and `catalogs: {default: ...}` would define one catalog twice.
+    Some(out)
+}
+
+/// Does the workspace file leave resolution as the lockfile recorded it? The
+/// overrides must be equal. Every catalog entry the lockfile recorded must
+/// have the same spec in the file; entries the file adds that the lockfile
+/// does not list are unused (pnpm records only catalog entries something
+/// depends on). `false` when either side cannot be read.
+pub fn pnpm_yaml_agrees(lock: &str, yaml: &str) -> bool {
+    let (Some(lock), Some(yaml)) = (pnpm_lock_resolution(lock), pnpm_workspace_resolution(yaml))
+    else {
+        return false;
+    };
+    lock.overrides == yaml.overrides
+        && lock.catalogs.iter().all(|(cat, entries)| {
+            entries
+                .iter()
+                .all(|(name, spec)| yaml.catalogs.get(cat).and_then(|c| c.get(name)) == Some(spec))
+        })
+}
+
 /// Close the dependency being read: it must have had a specifier.
 fn finish_name(name: &mut Option<String>, spec_seen: &mut bool) -> Option<()> {
     if name.take().is_some() && !*spec_seen {
@@ -462,7 +701,12 @@ pub(crate) fn split_key(line: &str) -> Option<(String, &str)> {
         _ => {
             let end = line.find(':')?;
             let key = &line[..end];
-            if key.is_empty() || key.contains([' ', '#', '{', '[', '&', '*', '|', '>', '!']) {
+            // `>` only starts a block scalar; inside a key it is pnpm's override
+            // path separator (`pkg@1>dep`).
+            if key.is_empty()
+                || key.starts_with('>')
+                || key.contains([' ', '#', '{', '[', '&', '*', '|', '!'])
+            {
                 return None;
             }
             (key.to_string(), &line[end..])
@@ -1145,5 +1389,269 @@ packages:
         // A lockfile's format is told by its name: npm text under a pnpm name.
         assert!(!pnpm(NPM_SINGLE, ".", SINGLE_JSON));
         assert!(!npm(PNPM_SINGLE, "", SINGLE_JSON));
+    }
+
+    // What pnpm 12.16 wrote for this workspace file (offline `file:` deps; the
+    // `unused` catalog entry is not in the lockfile).
+    const WS_YAML: &str = "catalog:
+  a: file:../pkgs/a1
+  unused: file:../pkgs/u1
+catalogs:
+  x:
+    b: file:../pkgs/b1
+overrides:
+  '@s/y': file:../pkgs/s2
+  z>x: file:../pkgs/x1
+";
+
+    const WS_LOCK: &str = "lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+catalogs:
+  default:
+    a:
+      specifier: file:../pkgs/a1
+      version: file:../pkgs/a1
+  x:
+    b:
+      specifier: file:../pkgs/b1
+      version: file:../pkgs/b1
+
+overrides:
+  '@s/y': file:../pkgs/s2
+  z>x: file:../pkgs/x1
+
+importers:
+
+  .:
+    dependencies:
+      a:
+        specifier: 'catalog:'
+        version: file:../pkgs/a1
+
+packages:
+
+  a@file:../pkgs/a1:
+    resolution: {directory: ../pkgs/a1, type: directory}
+";
+
+    fn res(catalogs: &[(&str, &[(&str, &str)])], overrides: &[(&str, &str)]) -> PnpmResolution {
+        PnpmResolution {
+            catalogs: catalogs
+                .iter()
+                .map(|(c, e)| {
+                    let e = e.iter().map(|(n, v)| (n.to_string(), v.to_string()));
+                    (c.to_string(), e.collect())
+                })
+                .collect(),
+            overrides: overrides
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn reads_catalogs_and_overrides_from_a_lockfile() {
+        let want = res(
+            &[
+                ("default", &[("a", "file:../pkgs/a1")]),
+                ("x", &[("b", "file:../pkgs/b1")]),
+            ],
+            &[("@s/y", "file:../pkgs/s2"), ("z>x", "file:../pkgs/x1")],
+        );
+        assert_eq!(pnpm_lock_resolution(WS_LOCK), Some(want));
+        // No sections at all: both empty.
+        assert_eq!(pnpm_lock_resolution(PNPM_SINGLE), Some(res(&[], &[])));
+        // A missing `overrides:` is an empty map, and so is `{}`.
+        let no_over = WS_LOCK.replace(
+            "overrides:\n  '@s/y': file:../pkgs/s2\n  z>x: file:../pkgs/x1\n\n",
+            "",
+        );
+        assert_eq!(pnpm_lock_resolution(&no_over).unwrap().overrides.len(), 0);
+        let empty = WS_LOCK.replace("overrides:\n  '@s/y'", "overrides: {}\nzz:\n  '@s/y'");
+        assert!(pnpm_lock_resolution(&empty).unwrap().overrides.is_empty());
+        assert_eq!(
+            pnpm_lock_resolution("lockfileVersion: '9.0'\ncatalogs: {}\n"),
+            Some(res(&[], &[]))
+        );
+        // Quote styles on keys and values.
+        let quoted = WS_LOCK.replace("'@s/y': file:../pkgs/s2", "\"@s/y\": 'file:../pkgs/s2'");
+        assert_eq!(pnpm_lock_resolution(&quoted), pnpm_lock_resolution(WS_LOCK));
+        // v6 is read the same way; other versions are not.
+        assert!(pnpm_lock_resolution(&WS_LOCK.replace("'9.0'", "'6.0'")).is_some());
+        assert_eq!(
+            pnpm_lock_resolution(&WS_LOCK.replace("'9.0'", "'5.4'")),
+            None
+        );
+        assert_eq!(
+            pnpm_lock_resolution(&WS_LOCK.replace("lockfileVersion: '9.0'\n", "")),
+            None
+        );
+        assert!(pnpm_lock_resolution(&WS_LOCK.replace('\n', "\r\n")).is_some());
+    }
+
+    #[test]
+    fn a_lockfile_layout_it_does_not_know_is_none() {
+        for (from, to) in [
+            // an unexpected indent, a tab, flow style, a comment
+            (
+                "      specifier: file:../pkgs/a1",
+                "       specifier: file:../pkgs/a1",
+            ),
+            (
+                "      specifier: file:../pkgs/a1",
+                "      specifier:\tfile:../pkgs/a1",
+            ),
+            (
+                "      specifier: file:../pkgs/a1",
+                "      specifier: {x: 1}",
+            ),
+            ("  x:\n    b:", "  x: {b: 1}\n    b:"),
+            (
+                "  '@s/y': file:../pkgs/s2",
+                "  # note\n  '@s/y': file:../pkgs/s2",
+            ),
+            ("  '@s/y': file:../pkgs/s2", "  '@s/y': *alias"),
+            ("  '@s/y': file:../pkgs/s2", "  '@s/y': >\n    x"),
+            ("catalogs:\n", "catalogs: {a: 1}\n"),
+            // a key this reader does not know inside a catalog entry
+            ("      version: file:../pkgs/a1", "      extra: 1"),
+            // a catalog entry with no specifier
+            ("      specifier: file:../pkgs/b1\n", ""),
+            // the same key twice
+            (
+                "  z>x: file:../pkgs/x1",
+                "  z>x: file:../pkgs/x1\n  z>x: file:../pkgs/x1",
+            ),
+        ] {
+            assert!(WS_LOCK.contains(from), "{from:?}");
+            assert_eq!(
+                pnpm_lock_resolution(&WS_LOCK.replacen(from, to, 1)),
+                None,
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_catalogs_and_overrides_from_a_workspace_file() {
+        let want = res(
+            &[
+                (
+                    "default",
+                    &[("a", "file:../pkgs/a1"), ("unused", "file:../pkgs/u1")],
+                ),
+                ("x", &[("b", "file:../pkgs/b1")]),
+            ],
+            &[("@s/y", "file:../pkgs/s2"), ("z>x", "file:../pkgs/x1")],
+        );
+        assert_eq!(pnpm_workspace_resolution(WS_YAML), Some(want));
+        assert_eq!(pnpm_workspace_resolution(""), Some(res(&[], &[])));
+        // Keys that do not change resolution, and their nested lines, are skipped.
+        let more = format!(
+            "# workspace\npackages:\n  - apps/*\n  - '!**/test/**'\nonlyBuiltDependencies:\n  - a\nneverBuiltDependencies: [b]\nignoredBuiltDependencies:\n  - c\npatchedDependencies:\n  a@1: patches/a.patch\n\n{WS_YAML}"
+        );
+        assert_eq!(
+            pnpm_workspace_resolution(&more),
+            pnpm_workspace_resolution(WS_YAML)
+        );
+        assert_eq!(
+            pnpm_workspace_resolution("catalog: {}\noverrides: {}\ncatalogs: {}\n"),
+            Some(res(&[], &[]))
+        );
+        assert!(pnpm_workspace_resolution(&WS_YAML.replace('\n', "\r\n")).is_some());
+    }
+
+    #[test]
+    fn a_workspace_file_it_does_not_know_is_none() {
+        for yaml in [
+            // a key outside `SETTLE_KEYS`
+            "packageExtensions:\n  a:\n    dependencies:\n      b: '1'\n",
+            "peerDependencyRules:\n  ignoreMissing: [a]\n",
+            "someNewSetting: true\n",
+            "packages: [a]\nlinkWorkspacePackages: true\n",
+            // flow style, anchors, block scalars, tabs, odd indents
+            "overrides: {a: x}\n",
+            "overrides: [a]\n",
+            "overrides:\n  a: {x: 1}\n",
+            "overrides:\n  a: *x\n",
+            "overrides:\n  a: &x 1\n",
+            "overrides:\n  a: |\n    x\n",
+            "overrides:\n  a: >\n    x\n",
+            "overrides:\n\ta: x\n",
+            "overrides:\n   a: x\n",
+            "overrides:\n  a: x\n    b: y\n",
+            "overrides:\n  a: x # note\n",
+            "catalog:\n  a: {x: 1}\n",
+            "catalogs:\n  x: {b: 1}\n",
+            "catalogs:\n  x:\n    b: 1\n      c: 2\n",
+            "catalogs:\n    x:\n      b: 1\n",
+            "catalogs: *c\n",
+            // the same key twice
+            "overrides:\n  a: x\n  a: y\n",
+            "catalog:\n  a: x\n  a: y\n",
+            "overrides:\n  a: x\noverrides:\n  b: y\n",
+            "catalog: {}\ncatalog:\n  a: x\n",
+        ] {
+            assert_eq!(pnpm_workspace_resolution(yaml), None, "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn the_workspace_file_agrees_only_with_what_the_lockfile_recorded() {
+        let agrees = |yaml: &str| pnpm_yaml_agrees(WS_LOCK, yaml);
+        assert!(agrees(WS_YAML));
+        // A setting that is not stored in the lockfile.
+        assert!(agrees(&format!("onlyBuiltDependencies:\n  - a\n{WS_YAML}")));
+        // An entry nothing depends on is not in the lockfile: allowed.
+        assert!(agrees(&WS_YAML.replace(
+            "  unused: file:../pkgs/u1\n",
+            "  unused: file:../pkgs/other\n"
+        )));
+        assert!(agrees(&WS_YAML.replace("  unused: file:../pkgs/u1\n", "")));
+        assert!(agrees(&WS_YAML.replace(
+            "  b: file:../pkgs/b1\n",
+            "  b: file:../pkgs/b1\n    c: file:../pkgs/c\n"
+        )));
+        // Overrides must be equal: added, removed, changed.
+        assert!(!agrees(
+            &WS_YAML.replace("overrides:\n", "overrides:\n  extra: '1'\n")
+        ));
+        assert!(!agrees(&WS_YAML.replace("  z>x: file:../pkgs/x1\n", "")));
+        assert!(!agrees(
+            &WS_YAML.replace("z>x: file:../pkgs/x1", "z>x: file:../pkgs/x2")
+        ));
+        assert!(!agrees(&WS_YAML.replace(
+            "overrides:\n  '@s/y': file:../pkgs/s2\n  z>x: file:../pkgs/x1\n",
+            ""
+        )));
+        // A catalog entry the lockfile recorded: bumped, removed, or moved.
+        assert!(!agrees(
+            &WS_YAML.replace("a: file:../pkgs/a1", "a: file:../pkgs/a2")
+        ));
+        assert!(!agrees(&WS_YAML.replace("  a: file:../pkgs/a1\n", "")));
+        assert!(!agrees(
+            &WS_YAML.replace("b: file:../pkgs/b1", "b: file:../pkgs/b2")
+        ));
+        assert!(!agrees(
+            &WS_YAML.replace("catalogs:\n  x:", "catalogs:\n  y:")
+        ));
+        // Unreadable on either side.
+        assert!(!pnpm_yaml_agrees(WS_LOCK, "packageExtensions: {}\n"));
+        assert!(!pnpm_yaml_agrees("not a lockfile", WS_YAML));
+        // A workspace file with nothing against a lockfile with nothing.
+        assert!(pnpm_yaml_agrees(
+            PNPM_SINGLE,
+            "onlyBuiltDependencies:\n  - a\n"
+        ));
+        // A lockfile that recorded overrides the file no longer has.
+        assert!(!pnpm_yaml_agrees(
+            WS_LOCK,
+            "onlyBuiltDependencies:\n  - a\n"
+        ));
     }
 }

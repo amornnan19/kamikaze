@@ -12,6 +12,7 @@ next build or install.** Anything else is shown as `(locked)`.
 | File | Owns |
 |---|---|
 | `src/scan.rs` | categories, project detection, artifact list, size, safety checks (`safety`, `still_deletable`) |
+| `src/lockfile.rs` | std-only JSON reader and npm/pnpm lockfile spec comparison used by the stale-lockfile rule |
 | `src/tui.rs` | screens: folder setup, category picker, results table, confirm |
 | `src/config.rs` | default folders: `KAMIKAZE_PATH`, `~/.config/kamikaze/paths`, first-run suggestions |
 | `src/update.rs` | `--update`, `--version` (commit embedded by `build.rs`) |

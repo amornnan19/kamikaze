@@ -755,8 +755,13 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
         let mut artifact_roots: Vec<&str> = Vec::new();
         for cat in project_categories(&dir) {
             for (rel, kind) in artifacts(cat) {
-                artifact_roots.extend(rel.split('/').next());
                 let p = dir.join(rel);
+                // A name shared with ordinary folders (`build`, `vendor`,
+                // `venv`) is only skipped when it really is the artifact.
+                // A nested path such as `storage/framework/views` always is.
+                if rel.contains('/') || artifact_present(cat, kind, &dir, &p) {
+                    artifact_roots.extend(rel.split('/').next());
+                }
                 if want.contains(&cat)
                     && p.is_dir()
                     && !p.is_symlink()
@@ -1823,6 +1828,32 @@ mod tests {
             assert!(why().unwrap().contains("contains a git repo"));
         }
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn descends_into_dirs_that_only_share_an_artifact_name() {
+        let root = tmp("shared");
+        let node = ["package.json", "package-lock.json", "node_modules/x"];
+        for (proj, dir, markers) in [
+            ("mvn", "build/tools", &["pom.xml"]),
+            ("gomod", "vendor/ui", &["go.mod"]),
+            ("pyproj", "venv/web", &["pyproject.toml"]),
+        ] {
+            layout(&root, &[&format!("{proj}/{}", markers[0])]);
+            for f in node {
+                layout(&root, &[&format!("{proj}/{dir}/{f}")]);
+            }
+        }
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(
+            rel(&found, &root),
+            [
+                ("gomod/vendor/ui/node_modules".into(), "Node.js"),
+                ("mvn/build/tools/node_modules".into(), "Node.js"),
+                ("pyproj/venv/web/node_modules".into(), "Node.js"),
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

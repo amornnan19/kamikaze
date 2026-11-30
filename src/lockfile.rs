@@ -293,11 +293,17 @@ const MANIFEST_BAILS: [&str; 6] = [
     "bundledDependencies",
 ];
 
+/// Parse a package.json. Editors on Windows save one with a byte order mark,
+/// which node accepts and strict JSON does not, so a leading U+FEFF is dropped.
+pub fn parse_manifest(text: &str) -> Option<Json> {
+    parse_json(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
 /// The specs a package.json asks for, or `None` when the manifest uses
 /// something this check cannot vouch for (`MANIFEST_BAILS`), or a section is
 /// not an object of strings.
 pub fn manifest_specs(package_json: &str) -> Option<Specs> {
-    let doc = parse_json(package_json)?;
+    let doc = parse_manifest(package_json)?;
     doc.members()?;
     if MANIFEST_BAILS.iter().any(|k| doc.get(k).is_some()) {
         return None;
@@ -811,6 +817,23 @@ packages:
         // An importer with nothing to record: `.: {}` in pnpm.
         assert_eq!(pnpm_specs(PNPM_WS, "."), Some(Specs::new()));
         assert_eq!(pnpm_specs(PNPM_WS, "packages/sx"), Some(Specs::new()));
+    }
+
+    #[test]
+    fn a_manifest_with_a_byte_order_mark_is_read() {
+        let bom = format!("\u{feff}{SINGLE_JSON}");
+        assert_eq!(manifest_specs(&bom), manifest_specs(SINGLE_JSON));
+        assert!(manifest_specs(&bom).is_some());
+        assert!(npm(NPM_SINGLE, "", &bom));
+        assert!(pnpm(PNPM_SINGLE, ".", &bom));
+        // Only a leading one, and only on a manifest: the JSON reader is strict.
+        assert_eq!(manifest_specs(&format!("{SINGLE_JSON}\u{feff}")), None);
+        assert_eq!(
+            manifest_specs(&format!("\u{feff}\u{feff}{SINGLE_JSON}")),
+            None
+        );
+        assert_eq!(parse_json(&bom), None);
+        assert!(parse_manifest(&bom).is_some());
     }
 
     #[test]

@@ -21,10 +21,11 @@ pub enum Category {
     Laravel,
     Python,
     Go,
+    Flutter,
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [
+    pub const ALL: [Category; 8] = [
         Category::Rust,
         Category::Node,
         Category::Next,
@@ -32,6 +33,7 @@ impl Category {
         Category::Laravel,
         Category::Python,
         Category::Go,
+        Category::Flutter,
     ];
 
     pub fn label(self) -> &'static str {
@@ -43,6 +45,7 @@ impl Category {
             Category::Laravel => "Laravel",
             Category::Python => "Python",
             Category::Go => "Go",
+            Category::Flutter => "Flutter",
         }
     }
 
@@ -56,6 +59,7 @@ impl Category {
             Category::Laravel => "vendor/, node_modules/, storage/framework/views",
             Category::Python => ".venv/, venv/, tool caches",
             Category::Go => "vendor/",
+            Category::Flutter => "build/, .dart_tool/",
         }
     }
 
@@ -68,6 +72,7 @@ impl Category {
             "laravel" | "php" => Some(Category::Laravel),
             "python" | "py" => Some(Category::Python),
             "go" | "golang" => Some(Category::Go),
+            "flutter" | "dart" => Some(Category::Flutter),
             _ => None,
         }
     }
@@ -177,6 +182,9 @@ pub fn project_categories(dir: &Path) -> Vec<Category> {
     if has(&["go.mod"]) {
         cats.push(Category::Go);
     }
+    if has(&["pubspec.yaml"]) {
+        cats.push(Category::Flutter);
+    }
     cats
 }
 
@@ -220,6 +228,7 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
             (".nox", "py cache"),
         ],
         Category::Go => &[("vendor", "go vendor")],
+        Category::Flutter => &[("build", "build"), (".dart_tool", ".dart_tool")],
     }
 }
 
@@ -407,6 +416,12 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             }
         }
         (Category::Python, "venv") => python_lock_reason(project),
+        (Category::Flutter, "build" | ".dart_tool") => lock_reason(
+            project,
+            "pubspec.yaml",
+            "pubspec.lock",
+            "no pubspec.lock, pub get may change versions",
+        ),
         (Category::Go, "go vendor") => lock_reason(
             project,
             "go.mod",
@@ -1290,6 +1305,65 @@ mod tests {
             SystemTime::now() - Duration::from_secs(7200),
         );
         assert!(why().unwrap().contains("go.sum older than go.mod"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_flutter_build_dirs() {
+        let root = tmp("flutter");
+        layout(
+            &root,
+            &[
+                "app/pubspec.yaml",
+                "app/pubspec.lock",
+                "app/build/app.bin",
+                "app/.dart_tool/package_config.json",
+                // Pods and Android build dirs belong to Apple and JVM, not here.
+                "app/ios/Pods/x",
+                "app/android/build/x",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(
+            rel(&found, &root),
+            [
+                ("app/.dart_tool".into(), "Flutter"),
+                ("app/build".into(), "Flutter")
+            ]
+        );
+        assert!(found.iter().all(still_deletable));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flutter_dirs_need_a_fresh_pubspec_lock() {
+        let root = tmp("fllock");
+        let why = |rel: &str, kind: &str| {
+            let proj = root.join("app");
+            safety(Category::Flutter, kind, &proj, &proj.join(rel))
+        };
+        layout(
+            &root,
+            &["app/pubspec.yaml", "app/build/x", "app/.dart_tool/x"],
+        );
+        assert!(why("build", "build").unwrap().contains("no pubspec.lock"));
+        assert!(
+            why(".dart_tool", ".dart_tool")
+                .unwrap()
+                .contains("no pubspec.lock")
+        );
+        layout(&root, &["app/pubspec.lock"]);
+        assert!(why("build", "build").is_none());
+        assert!(why(".dart_tool", ".dart_tool").is_none());
+        set_mtime(
+            &root.join("app/pubspec.lock"),
+            SystemTime::now() - Duration::from_secs(7200),
+        );
+        assert!(
+            why("build", "build")
+                .unwrap()
+                .contains("pubspec.lock older than pubspec.yaml")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

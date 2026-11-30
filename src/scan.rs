@@ -630,8 +630,14 @@ fn lock_is_stale(manifest: &Path, lock: &Path) -> bool {
 /// no longer describe the next install.
 #[derive(Debug)]
 enum Input {
-    /// A file, and the name shown when it is the reason for a lock.
-    File(PathBuf, String),
+    /// A file, and the name shown when it is the reason for a lock. A `config`
+    /// file (`.npmrc`, a workspace file, a pnpmfile) can be settled by an
+    /// install of its own; a patch file never is.
+    File {
+        path: PathBuf,
+        label: String,
+        config: bool,
+    },
     /// Something names an input that cannot be read (a `pnpmfile=` with no
     /// value, a malformed `patchedDependencies` entry, a patches dir that
     /// cannot be walked). Counts as newer: when unsure, lock. The text says
@@ -772,7 +778,11 @@ fn patch_dir_inputs(dir: &Path, out: &mut Vec<Input>) {
                 out.push(Input::Unsure("patches/".to_string()));
                 return;
             }
-            out.push(Input::File(e.path(), "patches/".to_string()));
+            out.push(Input::File {
+                path: e.path(),
+                label: "patches/".to_string(),
+                config: false,
+            });
         }
     }
 }
@@ -781,6 +791,90 @@ fn patch_dir_inputs(dir: &Path, out: &mut Vec<Input>) {
 fn file_label(p: &Path) -> String {
     p.file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// `.npmrc` keys that cannot change what an install from a lockfile puts in
+/// `node_modules`: the lockfile pins integrity hashes, so credentials, the
+/// registry to fetch from, proxies and TLS settings only decide how to reach
+/// the same files. An `.npmrc` with nothing but these (and blank or comment
+/// lines) is not an input at all, so adding a token does not lock anything.
+const IGNORABLE_NPMRC_KEYS: [&str; 12] = [
+    "_auth",
+    "_authToken",
+    "email",
+    "registry",
+    "proxy",
+    "https-proxy",
+    "noproxy",
+    "strict-ssl",
+    "cafile",
+    "ca",
+    "cert",
+    "key",
+];
+
+/// Per-host credential keys (`//host/:_authToken`), ignorable for the same
+/// reason; and `@scope:registry` is a registry setting.
+const IGNORABLE_NPMRC_HOST_SUFFIXES: [&str; 4] =
+    [":_authToken", ":_auth", ":username", ":_password"];
+
+/// The `key=value` pairs of an `.npmrc`, comments and blank lines dropped. A
+/// line without `=` has an empty key, which nothing ignores.
+fn npmrc_keys(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+        .map(|l| l.split_once('=').map_or("", |(k, _)| k.trim()))
+        .collect()
+}
+
+/// Does every setting in this `.npmrc` leave what is installed unchanged?
+fn npmrc_is_ignorable(text: &str) -> bool {
+    npmrc_keys(text).iter().all(|k| {
+        IGNORABLE_NPMRC_KEYS.contains(k)
+            || (k.starts_with("//") && IGNORABLE_NPMRC_HOST_SUFFIXES.iter().any(|s| k.ends_with(s)))
+            || (k.starts_with('@') && k.ends_with(":registry"))
+    })
+}
+
+/// Does this `.npmrc` set `lockfile` (to anything)? With `lockfile=false`
+/// pnpm ignores the lockfile, so a reinstall says nothing about it.
+fn npmrc_sets_lockfile(text: &str) -> bool {
+    npmrc_keys(text).contains(&"lockfile")
+}
+
+/// What `resolution_inputs` found.
+struct Inputs {
+    list: Vec<Input>,
+    /// An `.npmrc` among the inputs sets `lockfile`: no config input of this
+    /// lockfile can be settled by an install.
+    never_settled: bool,
+}
+
+/// The install marker the package manager writes into `node_modules` when it
+/// finishes: pnpm's `.modules.yaml`, npm's hidden lockfile. Yarn and bun have
+/// none. It is always the artifact's own: `pnpm install --filter` rewrites
+/// the workspace root's marker without installing every member.
+fn install_marker(project: &Path, lock: &Path) -> Option<PathBuf> {
+    let nm = project.join("node_modules");
+    match lock.file_name()?.to_str()? {
+        "pnpm-lock.yaml" => Some(nm.join(".modules.yaml")),
+        "package-lock.json" | "npm-shrinkwrap.json" => Some(nm.join(".package-lock.json")),
+        _ => None,
+    }
+}
+
+/// Has an install finished since `input` was last edited? The marker must be
+/// a regular file (never a symlink) modified after `input`, which itself must
+/// be a regular file.
+fn settled_by_install(input: &Path, marker: Option<&Path>) -> bool {
+    let regular = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let Some(marker) = marker else { return false };
+    if !regular(input) || !regular(marker) {
+        return false;
+    }
+    matches!((mtime(marker), mtime(input)), (Some(m), Some(i)) if m > i)
 }
 
 /// Files besides the project's own package.json that decide what an install
@@ -796,20 +890,45 @@ fn file_label(p: &Path) -> String {
 ///     a workspace file);
 ///   - patch files: everything under `patches/`, and the paths named by
 ///     `patchedDependencies` in the workspace file or in package.json.
-fn resolution_inputs(project: &Path, lock: &Path) -> Vec<Input> {
+fn resolution_inputs(project: &Path, lock: &Path) -> Inputs {
     let Some(base) = lock.parent() else {
-        return vec![Input::Unsure("the lockfile's dir".to_string())];
+        return Inputs {
+            list: vec![Input::Unsure("the lockfile's dir".to_string())],
+            never_settled: true,
+        };
+    };
+    let config = |path: PathBuf, label: &str| Input::File {
+        path,
+        label: label.to_string(),
+        config: true,
     };
     let mut out = Vec::new();
+    let mut never_settled = false;
     let mut npmrcs = vec![base.join(".npmrc")];
     if project != base {
         npmrcs.push(project.join(".npmrc"));
     }
     for p in &npmrcs {
-        out.push(Input::File(p.clone(), ".npmrc".to_string()));
+        match read_config(p) {
+            Ok(None) => {}
+            // Only settings that cannot change the install: not an input.
+            Ok(Some(text)) if npmrc_is_ignorable(&text) => {}
+            Ok(Some(text)) => {
+                never_settled |= npmrc_sets_lockfile(&text);
+                out.push(config(p.clone(), ".npmrc"));
+            }
+            // A symlink or an unreadable file: judged by `input_is_newer`.
+            Err(()) => {
+                never_settled = true;
+                out.push(config(p.clone(), ".npmrc"));
+            }
+        }
     }
     if lock.file_name().is_none_or(|n| n != "pnpm-lock.yaml") {
-        return out;
+        return Inputs {
+            list: out,
+            never_settled,
+        };
     }
 
     // Workspace files: next to the lockfile, then each ancestor, with the stop
@@ -828,53 +947,67 @@ fn resolution_inputs(project: &Path, lock: &Path) -> Vec<Input> {
         }
     }
     for w in &workspaces {
-        out.push(Input::File(w.clone(), "pnpm-workspace.yaml".to_string()));
+        out.push(config(w.clone(), "pnpm-workspace.yaml"));
     }
-    out.push(Input::File(
-        base.join(".pnpmfile.cjs"),
-        ".pnpmfile.cjs".to_string(),
-    ));
+    // pnpm loads either spelling of the hook file.
+    for hook in [".pnpmfile.cjs", ".pnpmfile.mjs"] {
+        out.push(config(base.join(hook), hook));
+    }
 
     // Paths named inside config files, each relative to the file naming it.
-    let mut named: Vec<(PathBuf, Result<String, ()>)> = Vec::new();
+    // `config` is false for patch files, which no install marker settles.
+    let mut named: Vec<(PathBuf, Result<String, ()>, bool)> = Vec::new();
     let mut add = |file: &Path,
                    text: Result<Option<String>, ()>,
-                   find: &dyn Fn(&str) -> Vec<Result<String, ()>>| {
+                   find: &dyn Fn(&str) -> Vec<Result<String, ()>>,
+                   config: bool| {
         let dir = file.parent().unwrap_or(base).to_path_buf();
+        let before = named.len();
         match text {
-            Err(()) => named.push((dir, Err(()))),
+            Err(()) => named.push((dir, Err(()), config)),
             Ok(None) => {}
-            Ok(Some(t)) => named.extend(find(&t).into_iter().map(|r| (dir.clone(), r))),
+            Ok(Some(t)) => named.extend(find(&t).into_iter().map(|r| (dir.clone(), r, config))),
         }
+        named.len() - before
     };
     for p in &npmrcs {
-        add(p, read_config(p), &npmrc_pnpmfiles);
+        add(p, read_config(p), &npmrc_pnpmfiles, true);
     }
+    let mut patched = 0;
     for w in &workspaces {
         let text = read_config(w);
-        add(w, text.clone(), &workspace_pnpmfiles);
-        add(w, text, &workspace_patches);
+        add(w, text.clone(), &workspace_pnpmfiles, true);
+        patched += add(w, text, &workspace_patches, false);
     }
     let manifest = base.join("package.json");
-    add(&manifest, read_config(&manifest), &manifest_patches);
-    for (dir, path) in named {
+    patched += add(&manifest, read_config(&manifest), &manifest_patches, false);
+    for (dir, path, is_config) in named {
         match path {
             Ok(rel) => {
                 let p = dir.join(&rel);
-                let label = if p.starts_with(base.join("patches")) {
+                let in_patches = p.starts_with(base.join("patches"));
+                let label = if in_patches {
                     "patches/".to_string()
                 } else {
                     file_label(&p)
                 };
-                out.push(Input::File(p, label));
+                out.push(Input::File {
+                    path: p,
+                    label,
+                    config: is_config,
+                });
             }
             Err(()) => out.push(Input::Unsure(
                 "an unreadable pnpmfile or patch entry".to_string(),
             )),
         }
     }
+    let _ = patched;
     patch_dir_inputs(&base.join("patches"), &mut out);
-    out
+    Inputs {
+        list: out,
+        never_settled,
+    }
 }
 
 /// Is `input` newer than `lock`, or impossible to judge? A missing file is
@@ -895,12 +1028,23 @@ fn newer_input_reason(project: &Path, lock: &Path) -> Option<String> {
             file_label(lock)
         )
     };
-    resolution_inputs(project, lock)
-        .iter()
-        .find_map(|i| match i {
-            Input::File(p, label) => input_is_newer(p, lock).then(|| because(label)),
-            Input::Unsure(what) => Some(because(what)),
-        })
+    let inputs = resolution_inputs(project, lock);
+    let marker = install_marker(project, lock);
+    inputs.list.iter().find_map(|i| match i {
+        Input::File {
+            path,
+            label,
+            config,
+        } => {
+            let newer = input_is_newer(path, lock);
+            // A config input an install has since processed is settled, unless
+            // an `.npmrc` turns the lockfile off.
+            let settled =
+                *config && !inputs.never_settled && settled_by_install(path, marker.as_deref());
+            (newer && !settled).then(|| because(label))
+        }
+        Input::Unsure(what) => Some(because(what)),
+    })
 }
 
 /// The lock reason for `node_modules` of `project` given its lockfile.
@@ -3364,6 +3508,262 @@ mod tests {
         .unwrap();
         set_mtime(&root.join("package.json"), old - hour);
         assert!(node_why(&web).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The file an install writes into `node_modules` when it finishes.
+    fn marker_at(dir: &Path, rel: &str, t: SystemTime, delta: i64) {
+        let path = dir.join("node_modules").join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "x").unwrap();
+        let secs = Duration::from_secs(delta.unsigned_abs() * 60);
+        set_mtime(&path, if delta >= 0 { t + secs } else { t - secs });
+    }
+
+    #[test]
+    fn an_install_settles_a_config_input() {
+        let root = tmp("settle");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let hoist = "shamefully-hoist=true\n";
+        for (lock_name, lock, marker) in [
+            ("pnpm-lock.yaml", PNPM_LOCK, ".modules.yaml"),
+            ("package-lock.json", NPM_LOCK, ".package-lock.json"),
+        ] {
+            let dir = root.join(lock_name);
+            let t = fresh_project(&dir, lock_name, lock, &manifest);
+            // The input is 60 min past the lockfile.
+            input_at(&dir, ".npmrc", hoist, t, true);
+            assert!(
+                node_why(&dir).unwrap().contains("older than .npmrc"),
+                "{lock_name}"
+            );
+            // An install that finished before the edit settles nothing.
+            marker_at(&dir, marker, t, 30);
+            assert!(node_why(&dir).is_some(), "{lock_name} older marker");
+            // One that finished after it does.
+            marker_at(&dir, marker, t, 90);
+            assert!(node_why(&dir).is_none(), "{lock_name} newer marker");
+            // The other lockfile's marker is no marker.
+            fs::remove_file(dir.join("node_modules").join(marker)).unwrap();
+            let other = if marker == ".modules.yaml" {
+                ".package-lock.json"
+            } else {
+                ".modules.yaml"
+            };
+            marker_at(&dir, other, t, 90);
+            assert!(node_why(&dir).is_some(), "{lock_name} wrong marker");
+        }
+        // pnpm's own config inputs settle the same way.
+        for (name, text) in [
+            ("pnpm-workspace.yaml", "catalog:\n  left-pad: ^1.3.0\n"),
+            (".pnpmfile.cjs", "module.exports = {}\n"),
+            (".pnpmfile.mjs", "export default {}\n"),
+        ] {
+            let dir = root.join(format!("pnpm{}", name.replace('.', "")));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, name, text, t, true);
+            assert!(
+                node_why(&dir)
+                    .unwrap()
+                    .contains(&format!("older than {name}")),
+                "{name}"
+            );
+            marker_at(&dir, ".modules.yaml", t, 90);
+            assert!(node_why(&dir).is_none(), "{name} settled");
+        }
+        // So does a custom pnpmfile and its config file.
+        let dir = root.join("custom");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(&dir, ".npmrc", "pnpmfile=hooks/p.cjs\n", t, false);
+        input_at(&dir, "hooks/p.cjs", "x", t, true);
+        assert!(node_why(&dir).is_some());
+        marker_at(&dir, ".modules.yaml", t, 90);
+        assert!(node_why(&dir).is_none());
+        // Yarn and bun write no marker, so a config edit keeps the lock.
+        let dir = root.join("yarn");
+        let t = fresh_project(&dir, "yarn.lock", "", &manifest);
+        input_at(&dir, ".npmrc", hoist, t, true);
+        marker_at(&dir, ".modules.yaml", t, 90);
+        marker_at(&dir, ".package-lock.json", t, 90);
+        assert!(
+            node_why(&dir)
+                .unwrap()
+                .contains("yarn.lock older than .npmrc")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_marker_must_be_a_regular_file_and_an_input_too() {
+        let root = tmp("settlelink");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let dir = root.join("marker");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(&dir, ".npmrc", "shamefully-hoist=true\n", t, true);
+        marker_at(&dir, "real", t, 90);
+        std::os::unix::fs::symlink(
+            dir.join("node_modules/real"),
+            dir.join("node_modules/.modules.yaml"),
+        )
+        .unwrap();
+        assert!(node_why(&dir).is_some());
+        // A symlinked input cannot be judged by its own age.
+        let dir = root.join("input");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(&dir, "real-npmrc", "shamefully-hoist=true\n", t, false);
+        std::os::unix::fs::symlink(dir.join("real-npmrc"), dir.join(".npmrc")).unwrap();
+        marker_at(&dir, ".modules.yaml", t, 90);
+        assert!(node_why(&dir).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_member_is_not_settled_by_the_workspace_root_marker() {
+        let root = tmp("settleroot");
+        let (web, old) = vouching_workspace(&root);
+        input_at(&root, ".npmrc", "shamefully-hoist=true\n", old, true);
+        assert!(node_why(&web).unwrap().contains("older than .npmrc"));
+        // `pnpm install --filter` rewrites the root's marker alone.
+        marker_at(&root, ".modules.yaml", old, 90);
+        assert!(node_why(&web).is_some());
+        // The member's own marker settles it.
+        marker_at(&web, ".modules.yaml", old, 90);
+        assert!(node_why(&web).is_none());
+        // A member's own .npmrc too.
+        input_at(&web, ".npmrc", "shamefully-hoist=true\n", old, true);
+        marker_at(&web, ".modules.yaml", old, 30);
+        assert!(node_why(&web).is_some());
+        marker_at(&web, ".modules.yaml", old, 120);
+        assert!(node_why(&web).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_npmrc_that_sets_lockfile_is_never_settled() {
+        let root = tmp("settlelockfile");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        for (i, text) in [
+            "lockfile=false\n",
+            "lockfile = true\n",
+            "# note\nlockfile=\nregistry=https://r.example\n",
+            "registry=x\nlockfile=false\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = root.join(format!("n{i}"));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, ".npmrc", text, t, true);
+            marker_at(&dir, ".modules.yaml", t, 90);
+            assert!(node_why(&dir).is_some(), "{text:?}");
+            // Another input is not settled either while it is in force.
+            input_at(&dir, "pnpm-workspace.yaml", "catalog: {}\n", t, true);
+            assert!(node_why(&dir).is_some(), "{text:?} with workspace");
+        }
+        // A commented-out line is not a setting.
+        let dir = root.join("commented");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(
+            &dir,
+            ".npmrc",
+            "# lockfile=false\nshamefully-hoist=true\n",
+            t,
+            true,
+        );
+        marker_at(&dir, ".modules.yaml", t, 90);
+        assert!(node_why(&dir).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_npmrc_with_only_credentials_and_registries_is_not_an_input() {
+        let root = tmp("npmrcauth");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let ignorable = [
+            "",
+            "# just a note\n",
+            "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+            "//host.example/:_auth=abc\n//host.example/:username=u\n//host.example/:_password=cA==\n",
+            "_auth=abc\n_authToken=t\nemail=a@b.c\nregistry=https://r.example\n",
+            "@scope:registry=https://r.example\n",
+            "proxy=http://p\nhttps-proxy=http://p\nnoproxy=localhost\nstrict-ssl=false\n",
+            "cafile=/etc/ca.pem\nca=x\ncert=y\nkey=z\n",
+            "; comment\n  registry = https://r.example  \n\n",
+        ];
+        for (i, text) in ignorable.into_iter().enumerate() {
+            let dir = root.join(format!("ok{i}"));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, ".npmrc", text, t, true);
+            assert!(node_why(&dir).is_none(), "{text:?}");
+            let npm = root.join(format!("npm{i}"));
+            let t = fresh_project(&npm, "package-lock.json", NPM_LOCK, &manifest);
+            input_at(&npm, ".npmrc", text, t, true);
+            assert!(node_why(&npm).is_none(), "npm {text:?}");
+        }
+        // One setting that is not on the list makes it an input again.
+        for (i, text) in [
+            "registry=x\nshamefully-hoist=true\n",
+            "//h/:_authToken=t\nnode-linker=hoisted\n",
+            "//h/:other=t\n",
+            "@scope:other=t\n",
+            "registry\n",
+            "overrides.x=1\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = root.join(format!("bad{i}"));
+            let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+            input_at(&dir, ".npmrc", text, t, true);
+            assert!(node_why(&dir).is_some(), "{text:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn patches_and_the_root_manifest_are_not_settled_by_a_marker() {
+        let root = tmp("settlepatch");
+        let manifest = pkg("1.0.0", r#""left-pad": "^1.3.0""#);
+        let dir = root.join("patch");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(
+            &dir,
+            "pnpm-workspace.yaml",
+            "patchedDependencies:\n  a: custom/x.patch\n",
+            t,
+            false,
+        );
+        input_at(&dir, "custom/x.patch", "x", t, true);
+        marker_at(&dir, ".modules.yaml", t, 90);
+        assert!(node_why(&dir).unwrap().contains("older than x.patch"));
+
+        // A file in the default patches dir, with something patched.
+        let dir = root.join("dir");
+        let t = fresh_project(&dir, "pnpm-lock.yaml", PNPM_LOCK, &manifest);
+        input_at(
+            &dir,
+            "pnpm-workspace.yaml",
+            "patchedDependencies:\n  a: custom/x.patch\n",
+            t,
+            false,
+        );
+        input_at(&dir, "custom/x.patch", "x", t, false);
+        input_at(&dir, "patches/b.patch", "x", t, true);
+        marker_at(&dir, ".modules.yaml", t, 90);
+        assert!(node_why(&dir).unwrap().contains("older than patches/,"));
+
+        let hour = Duration::from_secs(3600);
+        let (web, old) = vouching_workspace(&root.join("ws"));
+        let rootdir = root.join("ws");
+        fs::write(
+            rootdir.join("package.json"),
+            r#"{"name": "root", "pnpm": {"overrides": {"a": "2"}}}"#,
+        )
+        .unwrap();
+        set_mtime(&rootdir.join("package.json"), old + hour);
+        marker_at(&web, ".modules.yaml", old, 120);
+        marker_at(&rootdir, ".modules.yaml", old, 120);
+        assert!(node_why(&web).unwrap().contains("workspace root"));
         fs::remove_dir_all(root).unwrap();
     }
 

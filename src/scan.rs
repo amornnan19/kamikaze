@@ -19,15 +19,17 @@ pub enum Category {
     Next,
     Nest,
     Laravel,
+    Python,
 }
 
 impl Category {
-    pub const ALL: [Category; 5] = [
+    pub const ALL: [Category; 6] = [
         Category::Rust,
         Category::Node,
         Category::Next,
         Category::Nest,
         Category::Laravel,
+        Category::Python,
     ];
 
     pub fn label(self) -> &'static str {
@@ -37,6 +39,7 @@ impl Category {
             Category::Next => "Next.js",
             Category::Nest => "NestJS",
             Category::Laravel => "Laravel",
+            Category::Python => "Python",
         }
     }
 
@@ -48,6 +51,7 @@ impl Category {
             Category::Next => ".next/, node_modules/",
             Category::Nest => "dist/, node_modules/",
             Category::Laravel => "vendor/, node_modules/, storage/framework/views",
+            Category::Python => ".venv/, venv/, tool caches",
         }
     }
 
@@ -58,6 +62,7 @@ impl Category {
             "next" | "nextjs" | "next.js" => Some(Category::Next),
             "nest" | "nestjs" => Some(Category::Nest),
             "laravel" | "php" => Some(Category::Laravel),
+            "python" | "py" => Some(Category::Python),
             _ => None,
         }
     }
@@ -160,6 +165,10 @@ pub fn is_cargo_target(dir: &Path) -> bool {
 pub fn project_categories(dir: &Path) -> Vec<Category> {
     let mut cats = Vec::new();
     cats.extend(js_php_category(dir));
+    let has = |names: &[&str]| names.iter().any(|n| dir.join(n).is_file());
+    if has(&["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"]) {
+        cats.push(Category::Python);
+    }
     cats
 }
 
@@ -193,6 +202,25 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
             ("node_modules", "node_modules"),
             ("storage/framework/views", "views cache"),
         ],
+        Category::Python => &[
+            (".venv", "venv"),
+            ("venv", "venv"),
+            (".pytest_cache", "py cache"),
+            (".mypy_cache", "py cache"),
+            (".ruff_cache", "py cache"),
+            (".tox", "py cache"),
+            (".nox", "py cache"),
+        ],
+    }
+}
+
+/// Does the artifact at `path` really exist as `kind` for this project? Some
+/// names are only artifacts with a marker inside: any `venv/` dir is not a
+/// virtualenv unless it holds a `pyvenv.cfg`.
+fn artifact_present(cat: Category, kind: &str, _project: &Path, path: &Path) -> bool {
+    match (cat, kind) {
+        (Category::Python, "venv") => path.join("pyvenv.cfg").is_file(),
+        _ => true,
     }
 }
 
@@ -211,9 +239,10 @@ pub fn still_deletable(f: &Found) -> bool {
         Category::Rust => is_cargo_target(&f.path),
         cat => {
             project_categories(&f.project).contains(&cat)
-                && artifacts(cat)
-                    .iter()
-                    .any(|(rel, _)| f.project.join(rel) == f.path)
+                && artifacts(cat).iter().any(|(rel, kind)| {
+                    f.project.join(rel) == f.path
+                        && artifact_present(cat, kind, &f.project, &f.path)
+                })
         }
     };
     f.blocked.is_none()
@@ -367,6 +396,7 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
                 Some(lock) => stale_reason(&project.join("composer.json"), &lock),
             }
         }
+        (Category::Python, "venv") => python_lock_reason(project),
         (Category::Nest, "dist") if !project.join("src").is_dir() => {
             Some("no src/ to rebuild dist from".to_string())
         }
@@ -411,6 +441,45 @@ fn contains_git(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Lockfiles a Python project may pin its virtualenv with, and the manifest
+/// each one is checked against.
+const PY_LOCKS: [(&str, &str); 4] = [
+    ("uv.lock", "pyproject.toml"),
+    ("poetry.lock", "pyproject.toml"),
+    ("Pipfile.lock", "Pipfile"),
+    ("pdm.lock", "pyproject.toml"),
+];
+
+/// Why a virtualenv could not be rebuilt exactly: no lockfile and no fully
+/// pinned `requirements.txt`, or a lockfile older than its manifest.
+fn python_lock_reason(project: &Path) -> Option<String> {
+    if let Some((lock, manifest)) = PY_LOCKS.iter().find(|(l, _)| project.join(l).is_file()) {
+        return stale_reason(&project.join(manifest), &project.join(lock));
+    }
+    if requirements_pinned(&project.join("requirements.txt")) {
+        return None;
+    }
+    Some("no lockfile, reinstall may change versions".to_string())
+}
+
+/// Is every requirement in the file pinned with `==`? Blank lines and `#`
+/// comments are ignored. Options such as `-r`, `-e` or `--hash` count as not
+/// pinned, and so does a file with no requirement at all.
+fn requirements_pinned(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    !lines.is_empty()
+        && lines
+            .iter()
+            .all(|l| !l.starts_with('-') && l.contains("=="))
 }
 
 /// Latest mtime among a dir and its direct subdirs, a cheap "last used" proxy.
@@ -480,7 +549,12 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
             for (rel, kind) in artifacts(cat) {
                 artifact_roots.extend(rel.split('/').next());
                 let p = dir.join(rel);
-                if want.contains(&cat) && p.is_dir() && !p.is_symlink() && listed.insert(p.clone())
+                if want.contains(&cat)
+                    && p.is_dir()
+                    && !p.is_symlink()
+                    && !is_cargo_target(&p)
+                    && artifact_present(cat, kind, &dir, &p)
+                    && listed.insert(p.clone())
                 {
                     push(out, cat, kind, p, dir.clone());
                 }
@@ -1006,6 +1080,127 @@ mod tests {
         let got = reclaimable_size(&nm);
         assert_eq!(got, y + z);
         assert!(got < y + z + x);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Create the files (empty) and dirs (trailing `/`) under `root`.
+    fn layout(root: &Path, entries: &[&str]) {
+        for e in entries {
+            let p = root.join(e);
+            if e.ends_with('/') {
+                fs::create_dir_all(&p).unwrap();
+            } else {
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, "").unwrap();
+            }
+        }
+    }
+
+    fn find<'a>(found: &'a [Found], suffix: &str) -> &'a Found {
+        found
+            .iter()
+            .find(|f| f.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("{suffix} not found"))
+    }
+
+    #[test]
+    fn finds_python_venvs_and_caches() {
+        let root = tmp("py");
+        layout(
+            &root,
+            &[
+                "app/pyproject.toml",
+                "app/uv.lock",
+                "app/.venv/pyvenv.cfg",
+                "app/.venv/lib/x.py",
+                "app/.pytest_cache/v",
+                "app/.mypy_cache/v",
+                "app/.ruff_cache/v",
+                "app/.tox/v",
+                "app/.nox/v",
+                // `venv` without pyvenv.cfg is just a folder.
+                "app/venv/notes.txt",
+                // No Python marker: not a project.
+                "other/.venv/pyvenv.cfg",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(
+            rel(&found, &root),
+            [
+                ("app/.mypy_cache".into(), "Python"),
+                ("app/.nox".into(), "Python"),
+                ("app/.pytest_cache".into(), "Python"),
+                ("app/.ruff_cache".into(), "Python"),
+                ("app/.tox".into(), "Python"),
+                ("app/.venv".into(), "Python"),
+            ]
+        );
+        assert!(found.iter().all(still_deletable));
+        // The marker is re-checked at delete time.
+        let venv = find(&found, "app/.venv").clone();
+        fs::remove_file(venv.path.join("pyvenv.cfg")).unwrap();
+        assert!(!still_deletable(&venv));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn python_venv_needs_a_lock_or_pins() {
+        let root = tmp("pylock");
+        let why = |name: &str| {
+            let proj = root.join(name);
+            safety(Category::Python, "venv", &proj, &proj.join(".venv"))
+        };
+        let setup = |name: &str, files: &[&str]| {
+            layout(&root.join(name), files);
+            layout(&root.join(name), &[".venv/pyvenv.cfg"]);
+        };
+        setup("bare", &["pyproject.toml"]);
+        assert!(why("bare").unwrap().contains("no lockfile"));
+        setup("loose", &["requirements.txt"]);
+        fs::write(
+            root.join("loose/requirements.txt"),
+            "flask==3.0\nrequests>=2\n",
+        )
+        .unwrap();
+        assert!(why("loose").unwrap().contains("no lockfile"));
+        // An option line (`-r`, `--hash`) means not fully pinned, even with `==`.
+        setup("opts", &["requirements.txt"]);
+        fs::write(
+            root.join("opts/requirements.txt"),
+            "flask==3.0\n    --hash=sha256:a==b\n",
+        )
+        .unwrap();
+        assert!(why("opts").is_some());
+        setup("empty", &["requirements.txt"]);
+        assert!(why("empty").is_some());
+        setup("pinned", &["requirements.txt"]);
+        fs::write(
+            root.join("pinned/requirements.txt"),
+            "# deps\nflask==3.0  # web\n\nrequests==2.31\n",
+        )
+        .unwrap();
+        assert!(why("pinned").is_none());
+        for lock in ["uv.lock", "poetry.lock", "pdm.lock"] {
+            setup(lock, &["pyproject.toml", lock]);
+            assert!(why(lock).is_none(), "{lock}");
+        }
+        setup("pipenv", &["Pipfile", "Pipfile.lock"]);
+        assert!(why("pipenv").is_none());
+        // A lockfile older than its manifest locks.
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        set_mtime(&root.join("uv.lock/uv.lock"), old);
+        assert!(
+            why("uv.lock")
+                .unwrap()
+                .contains("uv.lock older than pyproject.toml")
+        );
+        set_mtime(&root.join("pipenv/Pipfile.lock"), old);
+        assert!(
+            why("pipenv")
+                .unwrap()
+                .contains("Pipfile.lock older than Pipfile")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -15,7 +15,7 @@ WORK=$(mktemp -d)
 BIN="$ROOT/target/release/kamikaze"
 CHROME=${CHROME:-chrome-headless}
 COLS=120
-ROWS=19
+ROWS=22
 
 cargo build --release --manifest-path "$ROOT/Cargo.toml" -q
 
@@ -70,6 +70,14 @@ echo '{}' > landing/package.json
 blob landing/node_modules/tailwindcss/lib.bin 35000000
 age 202611250000 landing/node_modules landing/node_modules/tailwindcss
 
+mkdir -p notebook
+echo '[project]' > notebook/pyproject.toml
+touch notebook/uv.lock
+mkdir -p notebook/.venv
+echo 'home = /usr/bin' > notebook/.venv/pyvenv.cfg
+blob notebook/.venv/lib/site-packages.bin 45000000
+age 202610010000 notebook/.venv notebook/.venv/lib
+
 # Drive the TUI. An explicit PATH skips the first-run folder screen.
 tmux kill-session -t kamikaze-shot 2>/dev/null || true
 tmux new-session -d -s kamikaze-shot -x $COLS -y $ROWS "$BIN $DEMO"
@@ -87,7 +95,7 @@ tmux kill-session -t kamikaze-shot 2>/dev/null || true
 
 for shot in picker results; do
   python3 "$ROOT/scripts/render_terminal.py" "$WORK/$shot.ans" "$WORK/$shot.html" kamikaze
-  "$CHROME" --headless=new --screenshot="$ROOT/assets/$shot.png" --window-size=1130,480 \
+  "$CHROME" --headless=new --screenshot="$ROOT/assets/$shot.png" --window-size=1130,$((ROWS * 19 + 125)) \
     --force-device-scale-factor=2 --hide-scrollbars "file://$WORK/$shot.html" 2>/dev/null
   echo "wrote assets/$shot.png"
 done

@@ -485,8 +485,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         draw_table(f, app, body);
     }
 
-    let keys =
-        " ↑↓ move  space mark  r recommended  a all/none  d delete  s rescan  c category  q quit";
+    let keys = " ↑↓ move  space mark  r recommended  a all/none  d delete  s rescan  c category  p folder  q quit";
     let foot = vec![
         Line::from(keys.dark_gray()),
         Line::from(Span::from(format!(" {}", app.status)).green()),

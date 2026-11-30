@@ -4,6 +4,7 @@
 mod config;
 mod scan;
 mod tui;
+mod update;
 
 use std::collections::HashSet;
 use std::env;
@@ -23,6 +24,7 @@ struct Opts {
     save: bool,
     reset: bool,
     show_where: bool,
+    update: bool,
 }
 
 fn usage() -> String {
@@ -49,6 +51,8 @@ OPTIONS:
     -s, --save PATH...     make PATHs the default folders and exit
         --where            print the default folders and where they come from
         --reset            forget the saved folders, the next run asks again
+        --update           install the latest version from GitHub
+    -V, --version          print the version
     -l, --list             print a report instead of opening the TUI
     -g, --global           (list) also report global caches (~/.cargo, ~/.npm, ...)
     -m, --min <SIZE>       (list) hide entries smaller than SIZE, e.g. 100M, 2G
@@ -107,6 +111,11 @@ fn parse_args() -> Result<Opts, String> {
             "-s" | "--save" => o.save = true,
             "--reset" => o.reset = true,
             "--where" => o.show_where = true,
+            "--update" => o.update = true,
+            "-V" | "--version" => {
+                println!("{}", update::version());
+                std::process::exit(0);
+            }
             "-c" | "--category" => {
                 let v = args.next().ok_or("--category needs a value")?;
                 o.categories = Some(parse_categories(&v)?);
@@ -219,6 +228,15 @@ fn main() -> ExitCode {
         }
     };
 
+    if o.update {
+        return match update::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if o.reset {
         return match config::reset() {
             Ok(Some(f)) => {

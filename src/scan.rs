@@ -1,7 +1,7 @@
 //! Filesystem scanning: find build outputs and dependency dirs of Rust,
 //! Node.js, Next.js, NestJS and Laravel projects, plus global caches.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -101,6 +101,37 @@ pub fn dir_size(root: &Path, seen: &mut Seen) -> u64 {
         }
     }
     total
+}
+
+/// Bytes deleting `root` would give back: a file counts only when every hard
+/// link to it is inside `root` (pnpm's node_modules links into a shared store,
+/// so those files free nothing).
+pub fn reclaimable_size(root: &Path) -> u64 {
+    // (dev, ino) -> (link count, links seen inside root, bytes)
+    let mut files: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.path().symlink_metadata() else {
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(e.path());
+            } else {
+                let entry =
+                    files
+                        .entry((md.dev(), md.ino()))
+                        .or_insert((md.nlink(), 0, md.blocks() * 512));
+                entry.1 += 1;
+            }
+        }
+    }
+    files
+        .values()
+        .filter(|(nlink, seen, _)| seen >= nlink)
+        .map(|(_, _, bytes)| bytes)
+        .sum()
 }
 
 /// First line of any `CACHEDIR.TAG` (see https://bford.info/cachedir/). It is
@@ -398,14 +429,13 @@ fn clock() -> SystemTime {
 
 fn push(
     out: &mut Vec<Found>,
-    seen: &mut Seen,
     category: Category,
     kind: &'static str,
     path: PathBuf,
     project: PathBuf,
 ) {
     let now = clock();
-    let size = dir_size(&path, seen);
+    let size = reclaimable_size(&path);
     let last_used = last_activity(&path);
     let blocked = safety(category, kind, &project, &path);
     let recommend = if blocked.is_none() {
@@ -426,7 +456,7 @@ fn push(
 }
 
 /// Find artifacts of the wanted categories below `root`.
-pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut Seen) {
+pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: &mut Seen) {
     let home = home();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -434,7 +464,7 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, seen: &
             for (rel, kind) in artifacts(cat) {
                 let p = dir.join(rel);
                 if p.is_dir() && !p.is_symlink() {
-                    push(out, seen, cat, kind, p, dir.clone());
+                    push(out, cat, kind, p, dir.clone());
                 }
             }
         }
@@ -448,7 +478,7 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, seen: &
             if is_cargo_target(&p) {
                 if want.contains(&Category::Rust) {
                     let project = dir.clone();
-                    push(out, seen, Category::Rust, "target", p, project);
+                    push(out, Category::Rust, "target", p, project);
                 }
                 continue; // never descend into a target dir
             }
@@ -919,6 +949,26 @@ mod tests {
                 .unwrap()
                 .contains("pnpm-lock.yaml older than package.json")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hard_links_outside_do_not_count() {
+        let root = tmp("links");
+        let nm = root.join("a/node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        fs::create_dir_all(root.join("store")).unwrap();
+        fs::write(nm.join("x"), vec![1u8; 8192]).unwrap();
+        fs::hard_link(nm.join("x"), root.join("store/x")).unwrap();
+        fs::write(nm.join("y"), vec![2u8; 8192]).unwrap();
+        fs::write(nm.join("z"), vec![3u8; 8192]).unwrap();
+        fs::hard_link(nm.join("z"), nm.join("z2")).unwrap();
+        let bytes = |p: &str| nm.join(p).symlink_metadata().unwrap().blocks() * 512;
+        let (x, y, z) = (bytes("x"), bytes("y"), bytes("z"));
+        assert!(y + z >= 16384);
+        let got = reclaimable_size(&nm);
+        assert_eq!(got, y + z);
+        assert!(got < y + z + x);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -254,3 +254,102 @@ In `src/tui.rs`:
 - `kamikaze --help`, the README table and the picker all list the same 11 categories.
 - tmux check of the picker: every quick key 1–9 and 0 starts the right category scan. Save captures under the scratchpad and report their paths.
 - The report lists every departure from this plan, per step.
+
+---
+
+# Round C: review fixes before merge
+
+**สรุปภาษาไทย:**
+- แก้ตามที่ `reviewer` เจอ ก่อน merge
+  - Python: ใช้ได้เฉพาะ lockfile จริง เลิกใช้ `requirements.txt`
+  - .NET `bin/`: lock เมื่อมีไฟล์ที่ถูกเขียนหลัง build ล่าสุด หรือเมื่อไม่มี `obj/`
+  - SwiftPM: ไม่นับ `.git` ใน `checkouts/`
+  - แก้ไม่ให้ข้ามโฟลเดอร์ที่ไม่ใช่ artifact จริง
+  - เพิ่ม test เรื่องการกันแถวซ้ำ
+  - แก้ README ให้ครบตามกติกา
+  - ชื่อในคอลัมน์ DIR แยกกันชัดขึ้น
+  - ถ้าอ่านบางส่วนของโฟลเดอร์ไม่ได้ให้ lock
+  - `GOPATH` ที่มีหลาย path ให้ใช้ path แรก
+- เรื่องที่เปิดเป็น issue แทน:
+  - lockfile ที่เครื่องมือไม่เขียนใหม่ทำให้ lock ค้าง
+  - path ที่สอง category อ้างพร้อมกันควรเช็คทุกกฎ
+
+The review of the finished branch found no blocker. It did find one false unlock under a stated rule (requirements pins), one real data-loss case (`.NET bin/` runtime data), a step-5 regression (descent skipped for absent artifacts), an untested dedupe, and README gaps against AGENTS.md. Round C fixes these on the same branch, one commit each, with `make lint && make test` before every commit.
+
+## C1. `fix: require a real lockfile for a Python venv`
+- Remove the `requirements.txt` path entirely. Delete `requirements_pinned` and its test cases.
+- `(Python, "venv")` is deletable only with `uv.lock`, `poetry.lock`, `Pipfile.lock` or `pdm.lock`, plus the existing stale check.
+- **Rejected:** a stricter pin parser. A hand-written `flask==3.0` still leaves transitive deps free, so no line check proves an exact restore.
+- `requirements.txt` stays a detection file.
+- Update the test to assert that a venv with only a fully pinned `requirements.txt` is locked with `no lockfile, reinstall may change versions`.
+
+## C2. `fix: lock .NET bin when it holds files written after the build`
+- `(Dotnet, "bin")` locks when:
+  - `obj/` is missing (reason `no obj/, cannot tell build output from app data`)
+  - or the newest mtime of any file under `bin/` is more than 60 s newer than the newest file under `obj/` (reason `has files written after the last build, may be app data`)
+  - or the same rule as `obj` fails (`no packages.lock.json, restore may change versions`)
+- Add a helper `newest_file_mtime(dir) -> Option<SystemTime>` (walk, no symlink follow).
+- Also add `lock_is_stale(<the .csproj/.fsproj/.vbproj>, packages.lock.json)` to `obj` and `bin`, with the reason format from #8. Use the first project file found in the dir.
+- Tests:
+  - `bin/Debug/net8.0/app.db` set 1 hour newer than `obj/x` locks.
+  - fresh `bin` and `obj` within 60 s with `packages.lock.json` is deletable.
+  - missing `obj/` locks.
+  - a stale csproj vs lock locks.
+
+## C3. `fix: ignore SwiftPM checkouts when looking for git repos`
+- `contains_git` gains a parameter `skip: &[&str]` of first-level subdir names not to search.
+- `safety()` passes `&["checkouts", "repositories"]` for `(Apple, "swiftpm")` and `&[]` otherwise.
+- **Reason:** SwiftPM re-clones these from `Package.resolved`, and `swift package edit` moves edited packages to `Packages/`, outside `.build`.
+- Test: `.build/checkouts/dep/.git` with `Package.resolved` is deletable. `.build/other/.git` still locks.
+- README "Safe by default" bullet for the git-repo rule: add `(SwiftPM's own checkouts in .build are re-cloned and do not count)`.
+
+## C4. `fix: lock a folder kamikaze cannot fully read`
+- `contains_git` returns a three-state enum: `Found`, `None`, `Unreadable`. Any `read_dir` error below the root counts as `Unreadable`.
+- `safety()` locks on `Unreadable` with `part of it cannot be read, cannot check it`.
+- Test with `fs::set_permissions(sub, 0o000)`, restoring `0o755` before cleanup. Skip the assertion when running as root (`libc` is unavailable, so check `fs::read_dir(sub).is_ok()` after chmod and return early if it is still readable).
+
+## C5. `fix: only skip descent into artifacts that are present`
+- In `scan()`, add an artifact's first component to the skip set only when `artifact_present(cat, kind, &p)` is true. Laravel `storage` keeps its unconditional skip.
+- Test `descends_into_dirs_that_only_share_an_artifact_name`. Each of these must be found:
+  - `mvn/pom.xml` + `mvn/build/tools/{package.json,package-lock.json,node_modules/}`
+  - `gomod/go.mod` + `gomod/vendor/ui/...node project...` (no `modules.txt`)
+  - `pyproj/pyproject.toml` + `pyproj/venv/web/...node project...` (no `pyvenv.cfg`)
+
+## C6. `test: a dir claimed by two categories is listed once`
+- Fixture: `app/pubspec.yaml` + `app/pubspec.lock` + `app/build.gradle` + `app/build/x`. Assert exactly one row for `app/build`, owned by `Flutter`.
+- Remove both `listed.insert` guards as a mutation and show the test fail.
+
+## C7. `style(tui): show the real folder name in the DIR column`
+- Python kinds become `.venv`, `venv`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` and `.nox`. `safety()` arms match all venv kinds through a helper `is_venv_kind`.
+- Run `make screenshots` and commit the assets if they change.
+
+## C8. `docs: list every lock rule and cache in the README`
+- `README.md:3` alt text: name all 11 ecosystems.
+- Safe by default:
+  - intro: `the next build, install or restore puts back exactly`.
+  - one bullet each:
+    - venv without a lockfile
+    - Go vendor without `go.sum`
+    - Flutter without `pubspec.lock`
+    - Pods without `Podfile.lock`
+    - SwiftPM without `Package.resolved`
+    - .NET `obj`/`bin` without `packages.lock.json` or `Directory.Packages.props`
+    - .NET `bin` with files written after the build
+    - Gradle/Maven dirs without their build file
+    - a folder that cannot be fully read
+- `--list --global` comment: `text report, including global caches (cargo, npm, composer, Go, Gradle, Maven, NuGet, Xcode)`.
+- SIZE line: `SIZE is the space a delete gives back: files hard-linked from outside the folder (such as pnpm's store on Linux) count as 0. On macOS pnpm clones files instead, so they count in full.`
+
+## C9. `fix: use the first GOPATH entry for the Go module cache`
+- Split `GOPATH` on `:` and take the first non-empty entry.
+- No test; env-var tests race. Check it manually with `--list --global` under a fake `HOME`.
+
+## Issues to open (main session, not implementer)
+- Bug: the stale-lockfile rule locks after a non-dependency manifest edit, because uv and pnpm do not rewrite an unchanged lockfile. Idea: compare against per-tool install markers.
+- Task: when a path is claimed by two categories, run every claimant's `safety()`.
+
+## Done (round C)
+- 9 commits added. `make lint` passes. `cargo test` is green 3/3.
+- Report one mutation per new or changed rule (C1–C5).
+- Report the final `assets/*.png` paths.
+- List any departure per step.

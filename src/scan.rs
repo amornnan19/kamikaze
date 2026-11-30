@@ -8,6 +8,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::lockfile;
+
 /// An artifact untouched for this long is recommended for deletion.
 pub const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
@@ -623,6 +625,40 @@ fn lock_is_stale(manifest: &Path, lock: &Path) -> bool {
     }
 }
 
+/// Does the npm or pnpm lockfile `lock` record the same dependency specs as
+/// the `package.json` of `project`? Any doubt (a symlink, a huge file, an
+/// unreadable one, a project outside the lockfile's dir, a format that is not
+/// understood) answers `false`, which keeps the lock.
+fn lockfile_vouches(project: &Path, lock: &Path) -> bool {
+    let manifest = project.join("package.json");
+    let Some(rel) = lock
+        .parent()
+        .and_then(|base| project.strip_prefix(base).ok())
+    else {
+        return false;
+    };
+    let mut importer = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(n) => match n.to_str() {
+                Some(n) => importer.push(n),
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    let read = |p: &Path| {
+        let md = p.symlink_metadata().ok()?;
+        (md.is_file() && md.len() <= lockfile::MAX_LOCK_BYTES)
+            .then(|| fs::read_to_string(p).ok())
+            .flatten()
+    };
+    match (read(lock), read(&manifest)) {
+        (Some(l), Some(m)) => lockfile::lock_matches(lock, &l, &importer.join("/"), &m),
+        _ => false,
+    }
+}
+
 /// The lock reason when `lock` is older than `manifest`, if it is.
 fn stale_reason(manifest: &Path, lock: &Path) -> Option<String> {
     let name = |p: &Path| {
@@ -710,9 +746,18 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             }
         }
         (Category::Node | Category::Next | Category::Nest | Category::Laravel, "node_modules") => {
+            let manifest = project.join("package.json");
             match find_up(project, "package.json", &JS_LOCKS) {
                 None => Some("no lockfile, reinstall may change versions".to_string()),
-                Some(lock) => stale_reason(&project.join("package.json"), &lock),
+                // A lockfile older than the manifest still vouches for it when
+                // it records the same dependency specs (a version bump or a
+                // script edit does not make npm or pnpm rewrite it).
+                Some(lock)
+                    if lock_is_stale(&manifest, &lock) && lockfile_vouches(project, &lock) =>
+                {
+                    None
+                }
+                Some(lock) => stale_reason(&manifest, &lock),
             }
         }
         (Category::Laravel, "vendor") => {
@@ -2496,6 +2541,171 @@ mod tests {
         assert!(!delete(&row).errors.is_empty());
         assert!(root.join("pkg/a/__pycache__/x.pyc").is_file());
         assert!(root.join("tests/__pycache__/z.pyc").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const NPM_LOCK: &str = r#"{"lockfileVersion": 3, "packages": {"": {"name": "app",
+        "version": "1.0.0", "dependencies": {"left-pad": "^1.3.0"}}}}"#;
+    const PNPM_LOCK: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      left-pad:\n        specifier: ^1.3.0\n        version: 1.3.0\n";
+    const PNPM_WS_LOCK: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  apps/web:\n    dependencies:\n      left-pad:\n        specifier: ^1.3.0\n        version: 1.3.0\n\n  packages/ui: {}\n";
+
+    fn pkg(version: &str, deps: &str) -> String {
+        format!(r#"{{"name": "app", "version": "{version}", "dependencies": {{{deps}}}}}"#)
+    }
+
+    /// A project whose lockfile is `age` older than its package.json.
+    fn stale_project(dir: &Path, lock_name: &str, lock: &str, manifest: &str) {
+        layout(dir, &["node_modules/x/y.js"]);
+        fs::write(dir.join(lock_name), lock).unwrap();
+        fs::write(dir.join("package.json"), manifest).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        set_mtime(&dir.join(lock_name), old);
+        set_mtime(&dir.join("package.json"), old + Duration::from_secs(3600));
+    }
+
+    fn node_why(project: &Path) -> Option<String> {
+        safety(
+            Category::Node,
+            "node_modules",
+            project,
+            &project.join("node_modules"),
+        )
+    }
+
+    #[test]
+    fn matching_lockfile_clears_a_stale_lock() {
+        let root = tmp("vouch");
+        let bump = pkg("1.0.1", r#""left-pad": "^1.3.0""#);
+        let added = pkg("1.0.1", r#""left-pad": "^1.3.0", "lodash": "^4""#);
+        let changed = pkg("1.0.1", r#""left-pad": "^1.4.0""#);
+        let stale = "package-lock.json older than package.json";
+
+        // A version bump only: npm and pnpm lockfiles still match.
+        stale_project(&root.join("npm"), "package-lock.json", NPM_LOCK, &bump);
+        assert!(node_why(&root.join("npm")).is_none());
+        stale_project(&root.join("pnpm"), "pnpm-lock.yaml", PNPM_LOCK, &bump);
+        assert!(node_why(&root.join("pnpm")).is_none());
+
+        // A dependency the lockfile does not record keeps the lock.
+        stale_project(&root.join("added"), "package-lock.json", NPM_LOCK, &added);
+        assert!(node_why(&root.join("added")).unwrap().contains(stale));
+        stale_project(
+            &root.join("changed"),
+            "package-lock.json",
+            NPM_LOCK,
+            &changed,
+        );
+        assert!(node_why(&root.join("changed")).unwrap().contains(stale));
+        stale_project(&root.join("pnpmadd"), "pnpm-lock.yaml", PNPM_LOCK, &added);
+        assert!(
+            node_why(&root.join("pnpmadd"))
+                .unwrap()
+                .contains("pnpm-lock.yaml older")
+        );
+
+        // Formats that are not read keep going by age.
+        stale_project(&root.join("bun"), "bun.lock", NPM_LOCK, &bump);
+        assert!(
+            node_why(&root.join("bun"))
+                .unwrap()
+                .contains("bun.lock older")
+        );
+        stale_project(&root.join("yarn"), "yarn.lock", "", &bump);
+        assert!(
+            node_why(&root.join("yarn"))
+                .unwrap()
+                .contains("yarn.lock older")
+        );
+        // A lockfile that cannot be parsed, and a manifest that cannot vouch.
+        stale_project(&root.join("junk"), "package-lock.json", "{", &bump);
+        assert!(node_why(&root.join("junk")).is_some());
+        let overrides =
+            format!(r#"{{"overrides": {{"a": "1"}}, "dependencies": {{"left-pad": "^1.3.0"}}}}"#);
+        stale_project(
+            &root.join("over"),
+            "package-lock.json",
+            NPM_LOCK,
+            &overrides,
+        );
+        assert!(node_why(&root.join("over")).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_is_checked_against_its_own_importer() {
+        let root = tmp("vouchws");
+        layout(&root, &["package.json"]);
+        fs::write(root.join("package.json"), r#"{"name": "root"}"#).unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), PNPM_WS_LOCK).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        set_mtime(&root.join("pnpm-lock.yaml"), old);
+        let web = root.join("apps/web");
+        layout(&web, &["node_modules/x/y.js"]);
+        let ui = root.join("packages/ui");
+        layout(&ui, &["node_modules/x/y.js"]);
+        let newer = old + Duration::from_secs(3600);
+        for (dir, manifest) in [
+            (&web, pkg("2.0.0", r#""left-pad": "^1.3.0""#)),
+            (&ui, r#"{"name": "ui", "version": "2.0.0"}"#.to_string()),
+        ] {
+            fs::write(dir.join("package.json"), manifest).unwrap();
+            set_mtime(&dir.join("package.json"), newer);
+        }
+        assert!(node_why(&web).is_none());
+        assert!(node_why(&ui).is_none());
+        // The root workspace dir itself matches `.: {}`.
+        layout(&root, &["node_modules/x/y.js"]);
+        set_mtime(&root.join("package.json"), newer);
+        assert!(node_why(&root).is_none());
+
+        // A new dependency in apps/web, as after `pnpm install --filter api`.
+        fs::write(
+            web.join("package.json"),
+            pkg("2.0.0", r#""left-pad": "^1.3.0", "lodash": "^4""#),
+        )
+        .unwrap();
+        set_mtime(&web.join("package.json"), newer);
+        assert!(
+            node_why(&web)
+                .unwrap()
+                .contains("pnpm-lock.yaml older than package.json")
+        );
+        // A package the lockfile has no importer for.
+        let other = root.join("apps/other");
+        layout(&other, &["node_modules/x/y.js"]);
+        fs::write(other.join("package.json"), r#"{"name": "o"}"#).unwrap();
+        set_mtime(&other.join("package.json"), newer);
+        assert!(node_why(&other).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_or_huge_lockfile_never_vouches() {
+        let root = tmp("vouchlink");
+        let bump = pkg("1.0.1", r#""left-pad": "^1.3.0""#);
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+
+        // The lockfile is a symlink to a matching file elsewhere.
+        let app = root.join("link");
+        stale_project(&app, "package-lock.json", NPM_LOCK, &bump);
+        let real = root.join("real-lock.json");
+        fs::rename(app.join("package-lock.json"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, app.join("package-lock.json")).unwrap();
+        set_mtime(&real, old);
+        assert!(node_why(&app).unwrap().contains("package-lock.json older"));
+
+        // A lockfile over the size cap, valid JSON padded with spaces.
+        let big = root.join("big");
+        stale_project(&big, "package-lock.json", "", &bump);
+        let mut text = NPM_LOCK.to_string();
+        text.push_str(&" ".repeat(lockfile::MAX_LOCK_BYTES as usize));
+        fs::write(big.join("package-lock.json"), text).unwrap();
+        set_mtime(&big.join("package-lock.json"), old);
+        assert!(node_why(&big).unwrap().contains("package-lock.json older"));
+        // Without the padding the same file vouches.
+        fs::write(big.join("package-lock.json"), NPM_LOCK).unwrap();
+        set_mtime(&big.join("package-lock.json"), old);
+        assert!(node_why(&big).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

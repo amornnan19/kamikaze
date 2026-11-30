@@ -38,9 +38,17 @@ folders untouched for 30 days or more are marked **(recommend)**.
 Needs a Rust toolchain.
 
 ```bash
-git clone https://github.com/amornnan19/kamikaze.git
-cd kamikaze
-make install        # installs to ~/.local/bin/kamikaze
+cargo install --git https://github.com/amornnan19/kamikaze --locked --root ~/.local
+```
+
+This puts `kamikaze` in `~/.local/bin`, which should be on your `PATH`.
+From a clone, `make install` does the same.
+
+To update later:
+
+```bash
+kamikaze --update     # installs the latest commit in place, if there is one
+kamikaze --version
 ```
 
 ## Use

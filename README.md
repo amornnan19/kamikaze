@@ -46,11 +46,16 @@ make install        # installs to ~/.local/bin/kamikaze
 ## Use
 
 ```bash
-kamikaze                      # scan ~/Documents/project
+kamikaze                      # scan the current directory
 kamikaze ~/code ~/work        # scan other folders
+kamikaze --save ~/code ~/work # make those the default from now on
 kamikaze -c next,laravel      # skip the category picker
 kamikaze --list --global      # text report, including ~/.cargo, ~/.npm and composer caches
 ```
+
+With no folder given, kamikaze scans, in order of preference: the folders in
+`KAMIKAZE_PATH` (colon separated), the ones saved with `--save` (kept in
+`~/.config/kamikaze/paths`), or the current directory.
 
 Pick a category first, **All** is the default:
 

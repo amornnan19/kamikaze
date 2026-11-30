@@ -11,8 +11,6 @@ use std::process::ExitCode;
 
 use scan::Category;
 
-const DEFAULT_ROOT: &str = "Documents/project";
-
 struct Opts {
     paths: Vec<PathBuf>,
     list: bool,
@@ -20,14 +18,20 @@ struct Opts {
     min: u64,
     top: Option<usize>,
     categories: Option<Vec<Category>>,
+    save: bool,
 }
 
 fn usage() -> String {
-    format!(
-        "kamikaze - find and delete bloated build outputs and dependency dirs
+    "kamikaze - find and delete bloated build outputs and dependency dirs
 
 USAGE:
-    kamikaze [OPTIONS] [PATH...]      (default PATH: ~/{DEFAULT_ROOT})
+    kamikaze [OPTIONS] [PATH...]
+
+Where to scan, first match wins:
+    1. PATH arguments
+    2. KAMIKAZE_PATH, colon separated (e.g. ~/code:~/work)
+    3. paths saved with --save, in ~/.config/kamikaze/paths
+    4. the current directory
 
 Opens a TUI: pick a category (All, Rust, Node.js, Next.js, NestJS, Laravel),
 then mark dirs to delete. Dirs unused for 30+ days are marked (recommend).
@@ -37,12 +41,68 @@ Anything else (no lockfile, no Cargo.toml, no src/) is shown as (locked).
 OPTIONS:
     -c, --category <LIST>  skip the picker: all, rust, node, next, nest, laravel
                            (comma separated)
+    -s, --save             remember the given PATHs as the default and exit
     -l, --list             print a report instead of opening the TUI
     -g, --global           (list) also report global caches (~/.cargo, ~/.npm, ...)
     -m, --min <SIZE>       (list) hide entries smaller than SIZE, e.g. 100M, 2G
     -n, --top <N>          (list) show only the N biggest entries
     -h, --help             show this help"
+        .into()
+}
+
+/// `$XDG_CONFIG_HOME/kamikaze/paths`, or `~/.config/kamikaze/paths`.
+fn config_file() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| scan::home().map(|h| h.join(".config")))?;
+    Some(base.join("kamikaze").join("paths"))
+}
+
+/// Expand a leading `~` so paths from env and config work like shell ones.
+fn expand(p: &str) -> PathBuf {
+    match (p.strip_prefix('~'), scan::home()) {
+        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
+            h.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(p),
+    }
+}
+
+/// Default scan roots when no PATH is given: env, then config, then cwd.
+fn default_roots() -> Vec<PathBuf> {
+    resolve_roots(
+        env::var("KAMIKAZE_PATH").ok().as_deref(),
+        config_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .as_deref(),
     )
+}
+
+fn resolve_roots(env_value: Option<&str>, config: Option<&str>) -> Vec<PathBuf> {
+    let split = |s: &str| -> Vec<PathBuf> {
+        s.split([':', '\n'])
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.starts_with('#'))
+            .map(expand)
+            .collect()
+    };
+    [env_value, config]
+        .into_iter()
+        .flatten()
+        .map(split)
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![PathBuf::from(".")])
+}
+
+fn save_roots(roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let file = config_file().ok_or("HOME is not set")?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let body: String = roots.iter().map(|r| format!("{}\n", r.display())).collect();
+    std::fs::write(&file, body).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
 }
 
 fn parse_categories(s: &str) -> Result<Vec<Category>, String> {
@@ -88,6 +148,7 @@ fn parse_args() -> Result<Opts, String> {
         min: 0,
         top: None,
         categories: None,
+        save: false,
     };
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
@@ -97,6 +158,7 @@ fn parse_args() -> Result<Opts, String> {
                 std::process::exit(0);
             }
             "-l" | "--list" => o.list = true,
+            "-s" | "--save" => o.save = true,
             "-c" | "--category" => {
                 let v = args.next().ok_or("--category needs a value")?;
                 o.categories = Some(parse_categories(&v)?);
@@ -114,9 +176,11 @@ fn parse_args() -> Result<Opts, String> {
             p => o.paths.push(PathBuf::from(p)),
         }
     }
+    if o.save && o.paths.is_empty() {
+        return Err("--save needs at least one PATH".into());
+    }
     if o.paths.is_empty() {
-        let home = scan::home().ok_or("HOME is not set, pass a PATH")?;
-        o.paths.push(home.join(DEFAULT_ROOT));
+        o.paths = default_roots();
     }
     Ok(o)
 }
@@ -193,6 +257,20 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if o.save {
+        return match save_roots(&roots) {
+            Ok(file) => {
+                println!("saved to {}:", file.display());
+                roots.iter().for_each(|r| println!("  {}", scan::show(r)));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if o.list {
         list(&o, &roots);
         return ExitCode::SUCCESS;
@@ -225,5 +303,33 @@ mod tests {
             [Category::Next, Category::Laravel]
         );
         assert!(parse_categories("go").is_err());
+    }
+
+    #[test]
+    fn root_resolution_order() {
+        let h = scan::home().unwrap();
+        let p = |s: &str| PathBuf::from(s);
+        // Env wins over config.
+        assert_eq!(
+            resolve_roots(Some("/a:~/b"), Some("/c\n")),
+            [p("/a"), h.join("b")]
+        );
+        // Empty env falls through to config, comments and blanks skipped.
+        assert_eq!(
+            resolve_roots(Some(""), Some("# mine\n/c\n\n/d\n")),
+            [p("/c"), p("/d")]
+        );
+        // Nothing set: current directory.
+        assert_eq!(resolve_roots(None, None), [p(".")]);
+        assert_eq!(resolve_roots(None, Some("\n")), [p(".")]);
+    }
+
+    #[test]
+    fn expands_tilde() {
+        let h = scan::home().unwrap();
+        assert_eq!(expand("~"), h);
+        assert_eq!(expand("~/code"), h.join("code"));
+        assert_eq!(expand("~other/x"), PathBuf::from("~other/x"));
+        assert_eq!(expand("/abs"), PathBuf::from("/abs"));
     }
 }

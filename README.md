@@ -1,6 +1,6 @@
 # kamikaze 神風
 
-![kamikaze listing build and dependency folders across Rust, Next.js, NestJS, Laravel and Node.js projects, with stale ones marked recommend and one locked](assets/results.png)
+![kamikaze listing build and dependency folders across Rust, Node.js, Next.js, NestJS, Laravel, Python, Go, Flutter, JVM, Apple and .NET projects, with stale ones marked recommend and one locked](assets/results.png)
 
 A fast terminal tool that finds the build outputs and dependency folders
 bloating your disk, and deletes the ones you pick. Think
@@ -23,8 +23,8 @@ careful about what it lets you delete.
 
 ## Safe by default
 
-Everything kamikaze lets you delete is something the next `cargo build`,
-`npm install` or `composer install` puts back exactly. Anything else shows as
+Everything kamikaze lets you delete is something the next build, install or
+restore puts back exactly. Anything else shows as
 **(locked)** and cannot be marked:
 
 - `node_modules/` or `vendor/` with no lockfile next to its `package.json` or
@@ -43,6 +43,21 @@ Everything kamikaze lets you delete is something the next `cargo build`,
 - a folder with a git repo inside it (for example a package installed from
   source), whose local commits a reinstall would not bring back (SwiftPM's own
   checkouts in `.build` are re-cloned and do not count)
+- a folder with a part kamikaze cannot read, since a git repo could hide there
+- a Python `.venv/` or `venv/` with no lockfile (`uv.lock`, `poetry.lock`,
+  `Pipfile.lock` or `pdm.lock`) or one older than its manifest; a hand-written
+  `requirements.txt` does not count, as it leaves transitive versions free
+- a Go `vendor/` with no `go.sum`
+- a Flutter `build/` or `.dart_tool/` with no `pubspec.lock`
+- CocoaPods `Pods/` with no `Podfile.lock`
+- SwiftPM `.build/` with no `Package.resolved`
+- .NET `obj/` or `bin/` with no `packages.lock.json` (or
+  `Directory.Packages.props` above it), or with a lockfile older than the
+  project file
+- .NET `bin/` holding files written after the last build, which may be app
+  data such as a SQLite file, or with no `obj/` to compare against
+- a Gradle `build/` or `.gradle/` with no Gradle build file, or a Maven
+  `target/` with no `pom.xml`
 
 A folder only counts as a Rust build output when it is a `target/` next to a
 `Cargo.toml`, or carries both markers cargo writes (`.rustc_info.json` and a
@@ -87,7 +102,7 @@ or press `p` inside the TUI. A path given on the command line, or in
 ```bash
 kamikaze ~/code               # scan another folder just this once
 kamikaze -c next,laravel      # skip the category picker
-kamikaze --list --global      # text report, including ~/.cargo, ~/.npm and composer caches
+kamikaze --list --global      # text report, including global caches (cargo, npm, composer, Go, Gradle, Maven, NuGet, Xcode)
 ```
 
 Pick a category first, **All** is the default:
@@ -107,7 +122,8 @@ Pick a category first, **All** is the default:
 | `q` / `Ctrl-C` | quit |
 
 SIZE is the space a delete gives back: files hard-linked from outside the
-folder (pnpm's store) count as 0.
+folder (such as pnpm's store on Linux) count as 0. On macOS pnpm clones files
+instead, so they count in full.
 
 ## Develop
 

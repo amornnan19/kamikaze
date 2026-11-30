@@ -2,7 +2,6 @@
 //! Node.js, Next.js, NestJS and Laravel projects, and clean them up.
 
 mod config;
-#[allow(dead_code)] // used from `scan` in a later commit
 mod lockfile;
 mod scan;
 mod tui;

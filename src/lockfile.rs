@@ -3,7 +3,7 @@
 //! every reader here is bounded and answers `None` on anything it does not
 //! fully understand: the caller treats that as "cannot vouch", never as a match.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// A parsed JSON value. Numbers stay as their source text; nothing here needs
@@ -114,6 +114,8 @@ impl Parser<'_> {
     fn object(&mut self, depth: usize) -> Option<Json> {
         self.i += 1; // `{`
         let mut members: Vec<(String, Json)> = Vec::new();
+        // Keys seen so far, so a duplicate costs a lookup, not a scan.
+        let mut keys: HashSet<String> = HashSet::new();
         self.ws();
         if self.eat(b'}') {
             return Some(Json::Obj(members));
@@ -121,7 +123,7 @@ impl Parser<'_> {
         loop {
             self.ws();
             let key = self.string()?;
-            if members.iter().any(|(k, _)| *k == key) {
+            if !keys.insert(key.clone()) {
                 return None;
             }
             self.ws();

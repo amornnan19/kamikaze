@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -99,6 +100,9 @@ pub struct Found {
     /// Short artifact label, e.g. "target", "node_modules", ".next".
     pub kind: &'static str,
     pub path: PathBuf,
+    /// Dirs a delete removes. Equal to `[path]` for every row except a grouped
+    /// one (`__pycache__`), whose path is only its project for display.
+    pub parts: Vec<PathBuf>,
     /// The project that owns the artifact (or the cache dir itself).
     pub project: PathBuf,
     pub size: u64,
@@ -341,6 +345,14 @@ pub fn still_deletable(f: &Found) -> bool {
         && f.path.is_dir()
         && !f.path.is_symlink()
         && safety_all(f.category, f.kind, &f.project, &f.path).is_none()
+}
+
+/// Delete an artifact after re-running every check. Removes only `f.parts`.
+pub fn delete(f: &Found) -> io::Result<()> {
+    if !still_deletable(f) {
+        return Err(io::Error::other("no longer safe to delete, skipped"));
+    }
+    f.parts.iter().try_for_each(fs::remove_dir_all)
 }
 
 /// Every (category, kind) of `project` whose artifact is `path`. A dir can be
@@ -728,6 +740,7 @@ fn push(
     out.push(Found {
         category,
         kind,
+        parts: vec![path.clone()],
         path,
         project,
         size,
@@ -874,6 +887,7 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
             out.push(Found {
                 category,
                 kind,
+                parts: vec![p.clone()],
                 project: p.clone(),
                 path: p,
                 size,
@@ -1895,6 +1909,34 @@ mod tests {
         // right before deleting must see Go's rule too.
         fs::remove_file(root.join("shop/go.sum")).unwrap();
         assert!(!still_deletable(v));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_removes_only_the_artifact() {
+        let root = tmp("delete");
+        layout(
+            &root,
+            &[
+                "app/package.json",
+                "app/package-lock.json",
+                "app/src/index.js",
+                "app/node_modules/x/y.js",
+                "locked/package.json",
+                "locked/node_modules/x/y.js",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let app = find(&found, "app/node_modules");
+        assert!(delete(app).is_ok());
+        assert!(!root.join("app/node_modules").exists());
+        assert!(root.join("app/package.json").is_file());
+        assert!(root.join("app/src/index.js").is_file());
+        // No lockfile: locked, refused, and nothing is removed.
+        let locked = find(&found, "locked/node_modules");
+        assert!(locked.blocked.is_some());
+        assert!(delete(locked).is_err());
+        assert!(root.join("locked/node_modules/x/y.js").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 

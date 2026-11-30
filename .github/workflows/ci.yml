@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+      - name: Lint
+        run: make lint
+      - name: Test
+        run: make test
+
+  # Posts the result of `check` to Discord (#kamikaze-ci). Skipped where the
+  # secret is not available (Dependabot and fork PRs), so it never fails a run.
+  notify:
+    needs: check
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post result to Discord
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_KAMIKAZE_CI }}
+          RESULT: ${{ needs.check.result }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.head_ref || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Untrusted text goes through env and jq --arg, never into the script.
+          TITLE: ${{ github.event.pull_request.title || github.event.head_commit.message }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "No webhook secret in this context; skipping."
+            exit 0
+          fi
+          case "$RESULT" in
+            success) color=3066993; label="passed" ;;
+            cancelled) color=9807270; label="cancelled" ;;
+            *) color=15158332; label="failed" ;;
+          esac
+          jq -n \
+            --arg title "CI $label: $REPO" \
+            --arg desc "$(printf '%s' "$TITLE" | head -n 1 | cut -c1-200)" \
+            --arg url "$RUN_URL" \
+            --arg ref "$REF_NAME" \
+            --arg event "$EVENT" \
+            --arg actor "$ACTOR" \
+            --argjson color "$color" \
+            '{embeds: [{title: $title, description: $desc, url: $url, color: $color,
+              fields: [
+                {name: "ref", value: $ref, inline: true},
+                {name: "event", value: $event, inline: true},
+                {name: "by", value: $actor, inline: true}
+              ]}]}' > payload.json
+          curl -sS --fail-with-body -X POST -H "Content-Type: application/json" \
+            -d @payload.json "$WEBHOOK"

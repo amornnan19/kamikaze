@@ -1,0 +1,57 @@
+name: Dependabot notify
+
+# Tells Discord when Dependabot opens a PR (#kamikaze-dependabot) and when
+# one of its PRs is merged (#kamikaze-ci).
+#
+# pull_request_target is used because a plain pull_request run from Dependabot
+# cannot read repo secrets. That is only safe while this workflow never checks
+# out or runs code from the PR: it reads PR metadata and nothing else.
+on:
+  pull_request_target:
+    types: [opened, reopened, closed]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post to Discord
+        env:
+          ACTION: ${{ github.event.action }}
+          WEBHOOK_OPENED: ${{ secrets.DISCORD_WEBHOOK_KAMIKAZE_DEPENDABOT }}
+          WEBHOOK_MERGED: ${{ secrets.DISCORD_WEBHOOK_KAMIKAZE_CI }}
+          # Untrusted text goes through env and jq --arg, never into the script.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ', ') }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$ACTION" = "closed" ]; then
+            webhook="$WEBHOOK_MERGED"; label="merged"; color=10181046
+          else
+            webhook="$WEBHOOK_OPENED"; label="opened"; color=3447003
+          fi
+          if [ -z "$webhook" ]; then
+            echo "No webhook secret; skipping."
+            exit 0
+          fi
+          jq -n \
+            --arg title "Dependabot PR #$PR_NUMBER $label" \
+            --arg desc "$(printf '%s' "$PR_TITLE" | head -n 1 | cut -c1-200)" \
+            --arg url "$PR_URL" \
+            --arg repo "$REPO" \
+            --arg labels "${PR_LABELS:-none}" \
+            --argjson color "$color" \
+            '{embeds: [{title: $title, description: $desc, url: $url, color: $color,
+              fields: [
+                {name: "repo", value: $repo, inline: true},
+                {name: "labels", value: $labels, inline: true}
+              ]}]}' > payload.json
+          curl -sS --fail-with-body -X POST -H "Content-Type: application/json" \
+            -d @payload.json "$webhook"

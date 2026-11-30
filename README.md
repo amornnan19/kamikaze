@@ -14,7 +14,7 @@ careful about what it lets you delete.
 | Next.js | `.next/`, `node_modules/` |
 | NestJS | `dist/`, `node_modules/` |
 | Laravel | `vendor/`, `node_modules/`, `storage/framework/views` |
-| Python | `.venv/`, `venv/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.nox/` |
+| Python | `.venv/`, `venv/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.nox/`, `__pycache__/` (one row per project) |
 | Go | `vendor/` |
 | Flutter | `build/`, `.dart_tool/` (`ios/Pods` and Android build dirs show under Apple and JVM) |
 | JVM | `build/`, `.gradle/` (Gradle), `target/` (Maven) |
@@ -47,6 +47,7 @@ restore puts back exactly. Anything else shows as
 - a Python `.venv/` or `venv/` with no lockfile (`uv.lock`, `poetry.lock`,
   `Pipfile.lock` or `pdm.lock`) or one older than its manifest; a hand-written
   `requirements.txt` does not count, as it leaves transitive versions free
+- a Python `__pycache__` that holds anything besides `.pyc` files
 - a Go `vendor/` with no `go.sum`, or one older than `go.mod`
 - a Flutter `build/` or `.dart_tool/` with no `pubspec.lock`, or one older
   than `pubspec.yaml`

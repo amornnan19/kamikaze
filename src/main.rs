@@ -178,7 +178,7 @@ fn list(o: &Opts, roots: &[PathBuf]) {
             f.category.label(),
             f.kind,
             scan::age(f.last_used),
-            scan::show(&f.path)
+            list_path(f)
         );
     }
     println!("{}", "-".repeat(60));
@@ -188,6 +188,20 @@ fn list(o: &Opts, roots: &[PathBuf]) {
         found.len(),
         shown.len()
     );
+}
+
+/// The path column: a grouped row (`__pycache__`) shows its pattern and count.
+fn list_path(f: &scan::Found) -> String {
+    if f.parts.as_slice() == std::slice::from_ref(&f.path) {
+        scan::show(&f.path)
+    } else {
+        format!(
+            "{}/**/{} ({} dirs)",
+            scan::show(&f.path),
+            f.kind,
+            f.parts.len()
+        )
+    }
 }
 
 /// Keep the directories among `paths`, canonicalized, warning about the rest.

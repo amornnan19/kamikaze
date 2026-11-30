@@ -583,34 +583,14 @@ const PY_LOCKS: [(&str, &str); 4] = [
     ("pdm.lock", "pyproject.toml"),
 ];
 
-/// Why a virtualenv could not be rebuilt exactly: no lockfile and no fully
-/// pinned `requirements.txt`, or a lockfile older than its manifest.
+/// Why a virtualenv could not be rebuilt exactly: no tool lockfile (a hand
+/// written `requirements.txt` leaves transitive dependencies free, so it never
+/// counts), or a lockfile older than its manifest.
 fn python_lock_reason(project: &Path) -> Option<String> {
-    if let Some((lock, manifest)) = PY_LOCKS.iter().find(|(l, _)| project.join(l).is_file()) {
-        return stale_reason(&project.join(manifest), &project.join(lock));
+    match PY_LOCKS.iter().find(|(l, _)| project.join(l).is_file()) {
+        Some((lock, manifest)) => stale_reason(&project.join(manifest), &project.join(lock)),
+        None => Some("no lockfile, reinstall may change versions".to_string()),
     }
-    if requirements_pinned(&project.join("requirements.txt")) {
-        return None;
-    }
-    Some("no lockfile, reinstall may change versions".to_string())
-}
-
-/// Is every requirement in the file pinned with `==`? Blank lines and `#`
-/// comments are ignored. Options such as `-r`, `-e` or `--hash` count as not
-/// pinned, and so does a file with no requirement at all.
-fn requirements_pinned(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let lines: Vec<&str> = text
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    !lines.is_empty()
-        && lines
-            .iter()
-            .all(|l| !l.starts_with('-') && l.contains("=="))
 }
 
 /// Latest mtime among a dir and its direct subdirs, a cheap "last used" proxy.
@@ -1309,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn python_venv_needs_a_lock_or_pins() {
+    fn python_venv_needs_a_lockfile() {
         let root = tmp("pylock");
         let why = |name: &str| {
             let proj = root.join(name);
@@ -1321,30 +1301,14 @@ mod tests {
         };
         setup("bare", &["pyproject.toml"]);
         assert!(why("bare").unwrap().contains("no lockfile"));
-        setup("loose", &["requirements.txt"]);
-        fs::write(
-            root.join("loose/requirements.txt"),
-            "flask==3.0\nrequests>=2\n",
-        )
-        .unwrap();
-        assert!(why("loose").unwrap().contains("no lockfile"));
-        // An option line (`-r`, `--hash`) means not fully pinned, even with `==`.
-        setup("opts", &["requirements.txt"]);
-        fs::write(
-            root.join("opts/requirements.txt"),
-            "flask==3.0\n    --hash=sha256:a==b\n",
-        )
-        .unwrap();
-        assert!(why("opts").is_some());
-        setup("empty", &["requirements.txt"]);
-        assert!(why("empty").is_some());
+        // A fully pinned requirements.txt still leaves transitive deps free.
         setup("pinned", &["requirements.txt"]);
         fs::write(
             root.join("pinned/requirements.txt"),
-            "# deps\nflask==3.0  # web\n\nrequests==2.31\n",
+            "flask==3.0\nrequests==2.31\n",
         )
         .unwrap();
-        assert!(why("pinned").is_none());
+        assert!(why("pinned").unwrap().contains("no lockfile"));
         for lock in ["uv.lock", "poetry.lock", "pdm.lock"] {
             setup(lock, &["pyproject.toml", lock]);
             assert!(why(lock).is_none(), "{lock}");

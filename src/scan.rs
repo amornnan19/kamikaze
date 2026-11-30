@@ -198,24 +198,56 @@ const JS_LOCKS: [&str; 6] = [
     "bun.lockb",
 ];
 
-/// Look for a lockfile in `dir` and its ancestors. A lockfile only counts
-/// next to its manifest (`package.json` / `composer.json`), so a monorepo's
-/// root lockfile counts but a stray one does not. The search stops at the
-/// repository root (a dir with `.git`) and never reaches `$HOME` or above.
-fn find_up(dir: &Path, manifest: &str, locks: &[&str]) -> bool {
+/// Look for a lockfile in `dir` and its ancestors and return its path. A
+/// lockfile only counts next to its manifest (`package.json` /
+/// `composer.json`), so a monorepo's root lockfile counts but a stray one does
+/// not. The search stops at the repository root (a dir with `.git`) and never
+/// reaches `$HOME` or above.
+fn find_up(dir: &Path, manifest: &str, locks: &[&str]) -> Option<PathBuf> {
     let home = home();
     for d in dir.ancestors() {
         if home.as_deref().is_some_and(|h| h.starts_with(d)) {
-            return false;
+            return None;
         }
-        if d.join(manifest).is_file() && locks.iter().any(|n| d.join(n).is_file()) {
-            return true;
+        if d.join(manifest).is_file()
+            && let Some(lock) = locks.iter().map(|n| d.join(n)).find(|l| l.is_file())
+        {
+            return Some(lock);
         }
         if d.join(".git").exists() {
-            return false;
+            return None;
         }
     }
-    false
+    None
+}
+
+/// Edits to a manifest more than this much after its lockfile was written mean
+/// the lockfile no longer matches, so a reinstall may resolve other versions.
+/// The slack absorbs a checkout writing both files a moment apart.
+const LOCK_SLACK: Duration = Duration::from_secs(2);
+
+/// Was `manifest` modified more than `LOCK_SLACK` after `lock`?
+fn lock_is_stale(manifest: &Path, lock: &Path) -> bool {
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (mtime(manifest), mtime(lock)) {
+        (Some(m), Some(l)) => m.duration_since(l).is_ok_and(|d| d > LOCK_SLACK),
+        _ => false,
+    }
+}
+
+/// The lock reason when `lock` is older than `manifest`, if it is.
+fn stale_reason(manifest: &Path, lock: &Path) -> Option<String> {
+    let name = |p: &Path| {
+        p.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    };
+    lock_is_stale(manifest, lock).then(|| {
+        format!(
+            "{} older than {}, reinstall may change versions",
+            name(lock),
+            name(manifest)
+        )
+    })
 }
 
 /// What git says about the files under an artifact. Variants are ordered by
@@ -283,21 +315,23 @@ fn is_bare(repo: &Path) -> bool {
 pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<String> {
     let reason = match kind {
         "target" if !project.join("Cargo.toml").is_file() => {
-            Some("no Cargo.toml, could not be rebuilt")
+            Some("no Cargo.toml, could not be rebuilt".to_string())
         }
-        "node_modules" if !find_up(project, "package.json", &JS_LOCKS) => {
-            Some("no lockfile, reinstall may change versions")
-        }
-        "vendor" if !find_up(project, "composer.json", &["composer.lock"]) => {
-            Some("no composer.lock, reinstall may change versions")
-        }
+        "node_modules" => match find_up(project, "package.json", &JS_LOCKS) {
+            None => Some("no lockfile, reinstall may change versions".to_string()),
+            Some(lock) => stale_reason(&project.join("package.json"), &lock),
+        },
+        "vendor" => match find_up(project, "composer.json", &["composer.lock"]) {
+            None => Some("no composer.lock, reinstall may change versions".to_string()),
+            Some(lock) => stale_reason(&project.join("composer.json"), &lock),
+        },
         "dist" if cat == Category::Nest && !project.join("src").is_dir() => {
-            Some("no src/ to rebuild dist from")
+            Some("no src/ to rebuild dist from".to_string())
         }
         _ => None,
     };
-    if let Some(r) = reason {
-        return Some(r.into());
+    if reason.is_some() {
+        return reason;
     }
     let recent = last_activity(path)
         .and_then(|t| clock().duration_since(t).ok())
@@ -697,11 +731,7 @@ mod tests {
         assert!(blocked("shop/vendor").unwrap().contains("composer.lock"));
         assert!(blocked("api/dist").unwrap().contains("src/"));
         // The repo root bounds the search: a lockfile above it does not count.
-        assert!(!find_up(
-            &root.join("nolock"),
-            "package.json",
-            &["pnpm-lock.yaml"]
-        ));
+        assert!(find_up(&root.join("nolock"), "package.json", &["pnpm-lock.yaml"]).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -713,7 +743,7 @@ mod tests {
         fs::write(root.join("app/package.json"), "{}").unwrap();
         // Lockfile above the project but with no package.json next to it.
         fs::write(root.join("package-lock.json"), "{}").unwrap();
-        assert!(!find_up(&root.join("app"), "package.json", &JS_LOCKS));
+        assert!(find_up(&root.join("app"), "package.json", &JS_LOCKS).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -813,6 +843,82 @@ mod tests {
         assert!(check().unwrap().contains("contains a git repo"));
         fs::remove_file(lib.join(".git")).unwrap();
         assert!(check().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn set_mtime(path: &Path, t: SystemTime) {
+        let f = if path.is_dir() {
+            fs::File::open(path)
+        } else {
+            fs::File::options().write(true).open(path)
+        };
+        f.unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn stale_lockfile_locks() {
+        let root = tmp("stale");
+        git_init(&root);
+        let mk = |p: &str| fs::create_dir_all(root.join(p)).unwrap();
+        let wr = |p: &str| fs::write(root.join(p), "{}").unwrap();
+        let t = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let hour = Duration::from_secs(3600);
+        let aged = |manifest: &str, lock: &str, gap: Duration| {
+            set_mtime(&root.join(lock), t);
+            set_mtime(&root.join(manifest), t + gap);
+        };
+
+        // Node: lockfile an hour older than package.json.
+        mk("app/node_modules");
+        wr("app/package.json");
+        wr("app/pnpm-lock.yaml");
+        let app = root.join("app");
+        let nm = app.join("node_modules");
+        let check = || safety(Category::Node, "node_modules", &app, &nm);
+        aged("app/package.json", "app/pnpm-lock.yaml", hour);
+        assert_eq!(
+            check().as_deref(),
+            Some("pnpm-lock.yaml older than package.json, reinstall may change versions")
+        );
+        // Within the slack the pair counts as written together.
+        aged(
+            "app/package.json",
+            "app/pnpm-lock.yaml",
+            Duration::from_secs(1),
+        );
+        assert!(check().is_none());
+
+        // Laravel: composer.json an hour newer than composer.lock.
+        mk("shop/vendor");
+        for f in ["artisan", "composer.json", "composer.lock"] {
+            wr(&format!("shop/{f}"));
+        }
+        let shop = root.join("shop");
+        let vendor = shop.join("vendor");
+        let check = || safety(Category::Laravel, "vendor", &shop, &vendor);
+        assert!(check().is_none());
+        aged("shop/composer.json", "shop/composer.lock", hour);
+        assert!(
+            check()
+                .unwrap()
+                .contains("composer.lock older than composer.json")
+        );
+
+        // Monorepo: the workspace's own package.json against the root lockfile.
+        mk("mono/apps/web/node_modules");
+        wr("mono/pnpm-lock.yaml");
+        wr("mono/package.json");
+        wr("mono/apps/web/package.json");
+        let web = root.join("mono/apps/web");
+        let nm = web.join("node_modules");
+        let check = || safety(Category::Node, "node_modules", &web, &nm);
+        assert!(check().is_none());
+        aged("mono/apps/web/package.json", "mono/pnpm-lock.yaml", hour);
+        assert!(
+            check()
+                .unwrap()
+                .contains("pnpm-lock.yaml older than package.json")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

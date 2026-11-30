@@ -23,10 +23,11 @@ pub enum Category {
     Go,
     Flutter,
     Jvm,
+    Apple,
 }
 
 impl Category {
-    pub const ALL: [Category; 9] = [
+    pub const ALL: [Category; 10] = [
         Category::Rust,
         Category::Node,
         Category::Next,
@@ -36,6 +37,7 @@ impl Category {
         Category::Go,
         Category::Flutter,
         Category::Jvm,
+        Category::Apple,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +51,7 @@ impl Category {
             Category::Go => "Go",
             Category::Flutter => "Flutter",
             Category::Jvm => "JVM",
+            Category::Apple => "Apple",
         }
     }
 
@@ -64,6 +67,7 @@ impl Category {
             Category::Go => "vendor/",
             Category::Flutter => "build/, .dart_tool/",
             Category::Jvm => "build/, .gradle/, target/ (Maven)",
+            Category::Apple => "Pods/, .build/ (SwiftPM)",
         }
     }
 
@@ -78,6 +82,7 @@ impl Category {
             "go" | "golang" => Some(Category::Go),
             "flutter" | "dart" => Some(Category::Flutter),
             "jvm" | "java" | "kotlin" | "gradle" | "maven" => Some(Category::Jvm),
+            "apple" | "xcode" | "ios" | "swift" => Some(Category::Apple),
             _ => None,
         }
     }
@@ -193,6 +198,9 @@ pub fn project_categories(dir: &Path) -> Vec<Category> {
     if has(&GRADLE_FILES) || has(&["pom.xml"]) {
         cats.push(Category::Jvm);
     }
+    if has(&["Podfile", "Package.swift"]) {
+        cats.push(Category::Apple);
+    }
     cats
 }
 
@@ -254,6 +262,7 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
             (".gradle", ".gradle"),
             ("target", "maven target"),
         ],
+        Category::Apple => &[("Pods", "Pods"), (".build", "swiftpm")],
     }
 }
 
@@ -267,6 +276,8 @@ fn artifact_present(cat: Category, kind: &str, project: &Path, path: &Path) -> b
         (Category::Go, "go vendor") => path.join("modules.txt").is_file(),
         (Category::Jvm, "build" | ".gradle") => has_gradle_file(project),
         (Category::Jvm, "maven target") => project.join("pom.xml").is_file(),
+        (Category::Apple, "Pods") => project.join("Podfile").is_file(),
+        (Category::Apple, "swiftpm") => project.join("Package.swift").is_file(),
         _ => true,
     }
 }
@@ -456,6 +467,18 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
         (Category::Jvm, "maven target") if !project.join("pom.xml").is_file() => {
             Some("no pom.xml next to it".to_string())
         }
+        (Category::Apple, "Pods") => lock_reason(
+            project,
+            "Podfile",
+            "Podfile.lock",
+            "no Podfile.lock, pod install may change versions",
+        ),
+        (Category::Apple, "swiftpm") => lock_reason(
+            project,
+            "Package.swift",
+            "Package.resolved",
+            "no Package.resolved, swift build may change versions",
+        ),
         (Category::Go, "go vendor") => lock_reason(
             project,
             "go.mod",
@@ -722,6 +745,16 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
         (Category::Go, "go mod", go_mod),
         (Category::Jvm, "gradle", h.join(".gradle/caches")),
         (Category::Jvm, "maven", h.join(".m2/repository")),
+        (
+            Category::Apple,
+            "DerivedData",
+            h.join("Library/Developer/Xcode/DerivedData"),
+        ),
+        (
+            Category::Apple,
+            "simulator",
+            h.join("Library/Developer/CoreSimulator/Caches"),
+        ),
     ];
     for (category, kind, p) in candidates {
         if want.contains(&category) && p.is_dir() {
@@ -1467,6 +1500,71 @@ mod tests {
         assert!(why("build", "build").is_none());
         assert!(why(".gradle", ".gradle").is_none());
         assert!(why("maven target", "target").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_pods_and_swiftpm_builds() {
+        let root = tmp("apple");
+        layout(
+            &root,
+            &[
+                "ios-app/Podfile",
+                "ios-app/Podfile.lock",
+                "ios-app/Pods/A/a.m",
+                "lib/Package.swift",
+                "lib/Package.resolved",
+                "lib/.build/debug/x",
+                // No Podfile: `Pods/` is just a folder.
+                "other/Pods/x",
+                "other/Package.swift",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(
+            rel(&found, &root),
+            [
+                ("ios-app/Pods".into(), "Apple"),
+                ("lib/.build".into(), "Apple"),
+            ]
+        );
+        assert!(found.iter().all(still_deletable));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn apple_dirs_need_a_fresh_lockfile() {
+        let root = tmp("applelock");
+        let why = |rel: &str, kind: &str| {
+            let proj = root.join("p");
+            safety(Category::Apple, kind, &proj, &proj.join(rel))
+        };
+        layout(
+            &root,
+            &["p/Podfile", "p/Package.swift", "p/Pods/x", "p/.build/x"],
+        );
+        assert!(why("Pods", "Pods").unwrap().contains("no Podfile.lock"));
+        assert!(
+            why(".build", "swiftpm")
+                .unwrap()
+                .contains("no Package.resolved")
+        );
+        layout(&root, &["p/Podfile.lock", "p/Package.resolved"]);
+        assert!(why("Pods", "Pods").is_none());
+        assert!(why(".build", "swiftpm").is_none());
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        set_mtime(&root.join("p/Podfile.lock"), old);
+        set_mtime(&root.join("p/Package.resolved"), old);
+        assert!(
+            why("Pods", "Pods")
+                .unwrap()
+                .contains("Podfile.lock older than Podfile")
+        );
+        assert!(
+            why(".build", "swiftpm")
+                .unwrap()
+                .contains("Package.resolved older than Package.swift")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

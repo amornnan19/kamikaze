@@ -327,6 +327,58 @@ fn always_skip(name: &str) -> bool {
     )
 }
 
+/// First path components of the artifacts `cats` claim in `dir`, which are
+/// never descended into: they hold dependencies, not projects. A name shared
+/// with ordinary folders (`build`, `vendor`, `venv`) only counts when it
+/// really is the artifact; a nested path such as `storage/framework/views`
+/// always does.
+fn artifact_roots(dir: &Path, cats: &[Category]) -> Vec<&'static str> {
+    cats.iter()
+        .flat_map(|&cat| {
+            artifacts(cat)
+                .iter()
+                .filter(move |(rel, kind)| {
+                    rel.contains('/') || artifact_present(cat, kind, dir, &dir.join(rel))
+                })
+                .filter_map(|(rel, _)| rel.split('/').next())
+        })
+        .collect()
+}
+
+/// What a walk below a project does with a subdir.
+#[derive(Debug, PartialEq, Eq)]
+enum Descent {
+    Enter,
+    /// Never entered: skipped names, `~/Library`, artifact dirs.
+    Skip,
+    /// A cargo target dir: never entered, but it is an artifact itself.
+    CargoTarget,
+}
+
+/// The one rule for descending into `child`, an entry of `dir` called `name`,
+/// shared by `scan()` and the `__pycache__` walk. `roots` are the artifact
+/// roots of `dir` and `home` is the user's home dir.
+fn descent(
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    child: &Path,
+    roots: &[&str],
+    home: Option<&Path>,
+) -> Descent {
+    if is_cargo_target(child) {
+        return Descent::CargoTarget;
+    }
+    let skipped = name
+        .to_str()
+        .is_some_and(|n| always_skip(n) || roots.contains(&n))
+        || (name == "Library" && Some(dir) == home);
+    if skipped {
+        Descent::Skip
+    } else {
+        Descent::Enter
+    }
+}
+
 /// Artifacts touched this recently are probably in use by a running build
 /// or dev server, so deleting them now could break it.
 pub const IN_USE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -365,17 +417,14 @@ pub fn still_deletable(f: &Found) -> bool {
 const PYCACHE: &str = "__pycache__";
 
 /// Every `__pycache__` dir of a Python project, sorted. Symlinks are not
-/// followed. The walk stays out of `.git`, `node_modules`, virtualenvs
-/// (anything with a `pyvenv.cfg`, whatever its name), Python's own artifact
-/// dirs, and subdirs that are Python projects with a row of their own.
-fn pycache_dirs(project: &Path) -> Vec<PathBuf> {
-    let artifact_roots: Vec<&str> = artifacts(Category::Python)
-        .iter()
-        .filter_map(|(rel, _)| rel.split('/').next())
-        .collect();
+/// followed. The walk keeps `scan()`'s boundaries (see `descent`) and also
+/// stays out of virtualenvs (anything with a `pyvenv.cfg`, whatever its name),
+/// nested repos, and subdirs that are Python projects with a row of their own.
+fn pycache_dirs(project: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![project.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        let roots = artifact_roots(&dir, &project_categories(&dir));
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             // `DirEntry::file_type` does not follow symlinks.
@@ -384,12 +433,11 @@ fn pycache_dirs(project: &Path) -> Vec<PathBuf> {
             }
             let p = e.path();
             let name = e.file_name();
-            let name = name.to_str().unwrap_or("");
             if name == PYCACHE {
                 found.push(p);
-            } else if !matches!(name, ".git" | "node_modules")
-                && !artifact_roots.contains(&name)
+            } else if descent(&dir, &name, &p, &roots, home) == Descent::Enter
                 && !p.join("pyvenv.cfg").is_file()
+                && p.join(".git").symlink_metadata().is_err()
                 && !project_categories(&p).contains(&Category::Python)
             {
                 stack.push(p);
@@ -863,8 +911,8 @@ fn push(
 }
 
 /// Push the one `__pycache__` row of a Python project, if it has any.
-fn push_pycache(out: &mut Vec<Found>, project: PathBuf) {
-    let parts = pycache_dirs(&project);
+fn push_pycache(out: &mut Vec<Found>, project: PathBuf, home: Option<&Path>) {
+    let parts = pycache_dirs(&project, home);
     if parts.is_empty() {
         return;
     }
@@ -892,23 +940,18 @@ fn push_pycache(out: &mut Vec<Found>, project: PathBuf) {
 /// Find artifacts of the wanted categories below `root`.
 pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: &mut Seen) {
     let home = home();
+    let home = home.as_deref();
     // Paths already reported, so a dir claimed by two categories shows once.
     let mut listed: HashSet<PathBuf> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         // Artifact dirs of every detected category are never descended into,
         // wanted or not: they hold dependencies, not projects.
-        let mut artifact_roots: Vec<&str> = Vec::new();
         let cats = project_categories(&dir);
+        let roots = artifact_roots(&dir, &cats);
         for &cat in &cats {
             for (rel, kind) in artifacts(cat) {
                 let p = dir.join(rel);
-                // A name shared with ordinary folders (`build`, `vendor`,
-                // `venv`) is only skipped when it really is the artifact.
-                // A nested path such as `storage/framework/views` always is.
-                if rel.contains('/') || artifact_present(cat, kind, &dir, &p) {
-                    artifact_roots.extend(rel.split('/').next());
-                }
                 if want.contains(&cat)
                     && p.is_dir()
                     && !p.is_symlink()
@@ -921,7 +964,7 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
             }
         }
         if want.contains(&Category::Python) && cats.contains(&Category::Python) {
-            push_pycache(out, dir.clone());
+            push_pycache(out, dir.clone(), home);
         }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
@@ -929,22 +972,16 @@ pub fn scan(root: &Path, want: &HashSet<Category>, out: &mut Vec<Found>, _seen: 
                 continue;
             }
             let p = e.path();
-            if is_cargo_target(&p) {
-                if want.contains(&Category::Rust) && listed.insert(p.clone()) {
-                    let project = dir.clone();
-                    push(out, Category::Rust, "target", p, project);
+            match descent(&dir, &e.file_name(), &p, &roots, home) {
+                Descent::Enter => stack.push(p),
+                Descent::Skip => {}
+                Descent::CargoTarget => {
+                    if want.contains(&Category::Rust) && listed.insert(p.clone()) {
+                        let project = dir.clone();
+                        push(out, Category::Rust, "target", p, project);
+                    }
                 }
-                continue; // never descend into a target dir
             }
-            let name = e.file_name();
-            if name
-                .to_str()
-                .is_some_and(|n| always_skip(n) || artifact_roots.contains(&n))
-                || (name == "Library" && Some(&dir) == home.as_ref())
-            {
-                continue;
-            }
-            stack.push(p);
         }
     }
 }
@@ -2256,6 +2293,61 @@ mod tests {
         // The project itself is not a repo, so only the nested one knows.
         let why = pycache_reason(&root, std::slice::from_ref(&part));
         assert!(why.unwrap().contains("tracked by git"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn pycache_parts(root: &Path, parts: &[PathBuf]) -> Vec<String> {
+        parts
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().display().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn pycache_walk_skips_library_under_home() {
+        let home = tmp("pycachehome");
+        layout(
+            &home,
+            &[
+                "requirements.txt",
+                "pkg/__pycache__/y.pyc",
+                "Library/Caches/x/__pycache__/l.pyc",
+            ],
+        );
+        let parts = pycache_dirs(&home, Some(&home));
+        assert_eq!(pycache_parts(&home, &parts), ["pkg/__pycache__"]);
+        // Without it being the home dir, `Library` is an ordinary folder.
+        let parts = pycache_dirs(&home, None);
+        assert_eq!(parts.len(), 2);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn pycache_walk_keeps_scan_boundaries() {
+        let root = tmp("pycachebounds");
+        layout(
+            &root,
+            &[
+                "pyproject.toml",
+                "Cargo.toml",
+                "build.gradle",
+                "pkg/__pycache__/y.pyc",
+                // Cargo's target and Gradle's build are other rows' business.
+                "target/debug/deps/__pycache__/t.pyc",
+                "build/classes/__pycache__/b.pyc",
+                // A nested clone owns its own files.
+                "libs/foo/.git/HEAD",
+                "libs/foo/__pycache__/f.pyc",
+                "libs/foo/pkg/__pycache__/g.pyc",
+            ],
+        );
+        let parts = pycache_dirs(&root, None);
+        assert_eq!(pycache_parts(&root, &parts), ["pkg/__pycache__"]);
+        // The same through a scan: the Rust and Python rows share nothing.
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let row = pycache_row(&found, &root).unwrap();
+        assert_eq!(pycache_parts(&root, &row.parts), ["pkg/__pycache__"]);
+        assert!(found.iter().any(|f| f.kind == "target"));
         fs::remove_dir_all(root).unwrap();
     }
 

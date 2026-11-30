@@ -20,16 +20,18 @@ pub enum Category {
     Nest,
     Laravel,
     Python,
+    Go,
 }
 
 impl Category {
-    pub const ALL: [Category; 6] = [
+    pub const ALL: [Category; 7] = [
         Category::Rust,
         Category::Node,
         Category::Next,
         Category::Nest,
         Category::Laravel,
         Category::Python,
+        Category::Go,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,6 +42,7 @@ impl Category {
             Category::Nest => "NestJS",
             Category::Laravel => "Laravel",
             Category::Python => "Python",
+            Category::Go => "Go",
         }
     }
 
@@ -52,6 +55,7 @@ impl Category {
             Category::Nest => "dist/, node_modules/",
             Category::Laravel => "vendor/, node_modules/, storage/framework/views",
             Category::Python => ".venv/, venv/, tool caches",
+            Category::Go => "vendor/",
         }
     }
 
@@ -63,6 +67,7 @@ impl Category {
             "nest" | "nestjs" => Some(Category::Nest),
             "laravel" | "php" => Some(Category::Laravel),
             "python" | "py" => Some(Category::Python),
+            "go" | "golang" => Some(Category::Go),
             _ => None,
         }
     }
@@ -169,6 +174,9 @@ pub fn project_categories(dir: &Path) -> Vec<Category> {
     if has(&["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"]) {
         cats.push(Category::Python);
     }
+    if has(&["go.mod"]) {
+        cats.push(Category::Go);
+    }
     cats
 }
 
@@ -211,6 +219,7 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
             (".tox", "py cache"),
             (".nox", "py cache"),
         ],
+        Category::Go => &[("vendor", "go vendor")],
     }
 }
 
@@ -220,6 +229,7 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
 fn artifact_present(cat: Category, kind: &str, _project: &Path, path: &Path) -> bool {
     match (cat, kind) {
         (Category::Python, "venv") => path.join("pyvenv.cfg").is_file(),
+        (Category::Go, "go vendor") => path.join("modules.txt").is_file(),
         _ => true,
     }
 }
@@ -397,6 +407,12 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             }
         }
         (Category::Python, "venv") => python_lock_reason(project),
+        (Category::Go, "go vendor") => lock_reason(
+            project,
+            "go.mod",
+            "go.sum",
+            "no go.sum, go mod vendor may change versions",
+        ),
         (Category::Nest, "dist") if !project.join("src").is_dir() => {
             Some("no src/ to rebuild dist from".to_string())
         }
@@ -441,6 +457,16 @@ fn contains_git(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Lock reason for a project with one manifest and one lockfile next to it:
+/// `missing` when the lockfile is absent, else the stale-lockfile reason.
+fn lock_reason(project: &Path, manifest: &str, lock: &str, missing: &str) -> Option<String> {
+    let lock = project.join(lock);
+    if !lock.is_file() {
+        return Some(missing.to_string());
+    }
+    stale_reason(&project.join(manifest), &lock)
 }
 
 /// Lockfiles a Python project may pin its virtualenv with, and the manifest
@@ -605,6 +631,24 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
     let Some(h) = home() else { return };
     let cargo = env::var_os("CARGO_HOME").map_or_else(|| h.join(".cargo"), PathBuf::from);
     let rustup = env::var_os("RUSTUP_HOME").map_or_else(|| h.join(".rustup"), PathBuf::from);
+    let go_cache = env::var_os("GOCACHE").map_or_else(
+        || {
+            if cfg!(target_os = "macos") {
+                h.join("Library/Caches/go-build")
+            } else {
+                h.join(".cache/go-build")
+            }
+        },
+        PathBuf::from,
+    );
+    let go_mod = env::var_os("GOMODCACHE").map_or_else(
+        || {
+            env::var_os("GOPATH")
+                .map_or_else(|| h.join("go"), PathBuf::from)
+                .join("pkg/mod")
+        },
+        PathBuf::from,
+    );
     let candidates = [
         (Category::Rust, "registry", cargo.join("registry")),
         (Category::Rust, "git-deps", cargo.join("git")),
@@ -625,6 +669,8 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
             h.join("Library/Caches/composer"),
         ),
         (Category::Laravel, "composer", h.join(".composer/cache")),
+        (Category::Go, "go build", go_cache),
+        (Category::Go, "go mod", go_mod),
     ];
     for (category, kind, p) in candidates {
         if want.contains(&category) && p.is_dir() {
@@ -1201,6 +1247,49 @@ mod tests {
                 .unwrap()
                 .contains("Pipfile.lock older than Pipfile")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_go_vendor_dirs() {
+        let root = tmp("go");
+        layout(
+            &root,
+            &[
+                "svc/go.mod",
+                "svc/go.sum",
+                "svc/vendor/modules.txt",
+                "svc/vendor/x/y.go",
+                // A vendor dir without modules.txt was not made by go.
+                "plain/go.mod",
+                "plain/go.sum",
+                "plain/vendor/readme",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(rel(&found, &root), [("svc/vendor".into(), "Go")]);
+        assert!(still_deletable(&found[0]));
+        fs::remove_file(root.join("svc/vendor/modules.txt")).unwrap();
+        assert!(!still_deletable(&found[0]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn go_vendor_needs_a_fresh_go_sum() {
+        let root = tmp("golock");
+        let why = || {
+            let proj = root.join("svc");
+            safety(Category::Go, "go vendor", &proj, &proj.join("vendor"))
+        };
+        layout(&root, &["svc/go.mod", "svc/vendor/modules.txt"]);
+        assert!(why().unwrap().contains("no go.sum"));
+        layout(&root, &["svc/go.sum"]);
+        assert!(why().is_none());
+        set_mtime(
+            &root.join("svc/go.sum"),
+            SystemTime::now() - Duration::from_secs(7200),
+        );
+        assert!(why().unwrap().contains("go.sum older than go.mod"));
         fs::remove_dir_all(root).unwrap();
     }
 

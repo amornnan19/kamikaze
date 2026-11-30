@@ -41,14 +41,14 @@ Where to scan, first match wins:
     4. nothing saved yet: the TUI asks which folder to use
 
 Opens a TUI: pick a category (All, Rust, Node.js, Next.js, NestJS, Laravel,
-Python),
+Python, Go),
 then mark dirs to delete. Dirs unused for 30+ days are marked (recommend).
 Only dirs that the next build/install recreates exactly can be deleted.
 Anything else (no lockfile, no Cargo.toml, no src/) is shown as (locked).
 
 OPTIONS:
     -c, --category <LIST>  skip the picker: all, rust, node, next, nest, laravel,
-                           python
+                           python, go
                            (comma separated)
     -s, --save PATH...     make PATHs the default folders and exit
         --where            print the default folders and where they come from

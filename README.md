@@ -47,7 +47,7 @@ restore puts back exactly. Anything else shows as
 - a Python `.venv/` or `venv/` with no lockfile (`uv.lock`, `poetry.lock`,
   `Pipfile.lock` or `pdm.lock`) or one older than its manifest; a hand-written
   `requirements.txt` does not count, as it leaves transitive versions free
-- a Python `__pycache__` that holds anything besides `.pyc` files
+- a Python `__pycache__` that holds anything besides `.pyc` or `.pyo` files
 - a Go `vendor/` with no `go.sum`, or one older than `go.mod`
 - a Flutter `build/` or `.dart_tool/` with no `pubspec.lock`, or one older
   than `pubspec.yaml`

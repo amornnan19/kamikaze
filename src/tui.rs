@@ -230,12 +230,11 @@ impl App {
                 keep.push(f);
                 continue;
             }
-            match scan::delete(&f) {
-                Ok(()) => freed += f.size,
-                Err(e) => {
-                    errors.push(format!("{}: {e}", scan::show(&f.path)));
-                    keep.push(f);
-                }
+            let done = scan::delete(&f);
+            freed += done.freed;
+            if !done.errors.is_empty() {
+                errors.extend(done.errors);
+                keep.push(f);
             }
         }
         self.set_items(keep);

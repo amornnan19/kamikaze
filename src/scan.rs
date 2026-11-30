@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -490,6 +489,15 @@ fn is_plain_pycache(project: &Path, part: &Path) -> bool {
     let Ok(rel) = part.strip_prefix(project) else {
         return false;
     };
+    // `..` or `.` would let a part name something outside the project, and an
+    // empty path would make the project itself the part.
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
     if part.file_name().is_none_or(|n| n != PYCACHE) || !is_real_dir(part) {
         return false;
     }
@@ -507,12 +515,38 @@ fn is_plain_pycache(project: &Path, part: &Path) -> bool {
     true
 }
 
-/// Delete an artifact after re-running every check. Removes only `f.parts`.
-pub fn delete(f: &Found) -> io::Result<()> {
+/// What `delete` did: the bytes given back by the parts that went, and one
+/// message per part that did not.
+#[derive(Debug, Default)]
+pub struct Deleted {
+    pub freed: u64,
+    pub errors: Vec<String>,
+}
+
+/// Delete an artifact after re-running every check. Removes only `f.parts`,
+/// and tries every part even when one fails.
+pub fn delete(f: &Found) -> Deleted {
+    let mut done = Deleted::default();
     if !still_deletable(f) {
-        return Err(io::Error::other("no longer safe to delete, skipped"));
+        done.errors.push(format!(
+            "{}: no longer safe to delete, skipped",
+            show(&f.path)
+        ));
+        return done;
     }
-    f.parts.iter().try_for_each(fs::remove_dir_all)
+    for part in &f.parts {
+        // A single part is the row itself, whose size is already known.
+        let size = if f.parts.len() == 1 {
+            f.size
+        } else {
+            reclaimable_size(part)
+        };
+        match fs::remove_dir_all(part) {
+            Ok(()) => done.freed += size,
+            Err(e) => done.errors.push(format!("{}: {e}", show(part))),
+        }
+    }
+    done
 }
 
 /// Every (category, kind) of `project` whose artifact is `path`. A dir can be
@@ -2108,14 +2142,18 @@ mod tests {
         );
         let found = scan_all(std::slice::from_ref(&root), &all(), false);
         let app = find(&found, "app/node_modules");
-        assert!(delete(app).is_ok());
+        let done = delete(app);
+        assert!(done.errors.is_empty());
+        assert_eq!(done.freed, app.size);
         assert!(!root.join("app/node_modules").exists());
         assert!(root.join("app/package.json").is_file());
         assert!(root.join("app/src/index.js").is_file());
         // No lockfile: locked, refused, and nothing is removed.
         let locked = find(&found, "locked/node_modules");
         assert!(locked.blocked.is_some());
-        assert!(delete(locked).is_err());
+        let done = delete(locked);
+        assert!(!done.errors.is_empty());
+        assert_eq!(done.freed, 0);
         assert!(root.join("locked/node_modules/x/y.js").is_file());
         fs::remove_dir_all(root).unwrap();
     }
@@ -2225,7 +2263,7 @@ mod tests {
         let found = scan_all(std::slice::from_ref(&root), &all(), false);
         let row = pycache_row(&found, &root).unwrap();
         assert_eq!(row.parts, [root.join("tests/__pycache__")]);
-        assert!(delete(&row).is_ok());
+        assert!(delete(&row).errors.is_empty());
         assert!(outside.join("cache/q.pyc").is_file());
         assert!(outside.join("deep/__pycache__/r.pyc").is_file());
         // A symlink handed in directly is refused as not a plain dir.
@@ -2352,6 +2390,67 @@ mod tests {
     }
 
     #[test]
+    fn a_part_that_cannot_go_does_not_stop_the_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("pycachepartial");
+        layout(
+            &root,
+            &[
+                "pyproject.toml",
+                "a/__pycache__/x.pyc",
+                "b/__pycache__/y.pyc",
+                "c/__pycache__/z.pyc",
+            ],
+        );
+        for f in [
+            "a/__pycache__/x.pyc",
+            "b/__pycache__/y.pyc",
+            "c/__pycache__/z.pyc",
+        ] {
+            fs::write(root.join(f), vec![0u8; 8192]).unwrap();
+        }
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        let row = pycache_row(&found, &root).unwrap();
+        assert_eq!(row.parts.len(), 3);
+        let size = |name: &str| reclaimable_size(&root.join(name).join("__pycache__"));
+        let (a, c) = (size("a"), size("c"));
+        // A read-only parent lets git and the walk see the part but not
+        // remove it from there.
+        let b = root.join("b");
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores permissions, so there is nothing to test there.
+        if fs::write(b.join("probe"), "").is_err() {
+            let done = delete(&row);
+            assert!(!root.join("a/__pycache__").exists());
+            assert!(!root.join("c/__pycache__").exists());
+            assert!(b.join("__pycache__").exists());
+            assert_eq!(done.freed, a + c);
+            assert_eq!(done.errors.len(), 1);
+            assert!(done.errors[0].contains("b/__pycache__"));
+        }
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_part_must_be_a_plain_path_inside_the_project() {
+        let root = tmp("pycacheplain");
+        layout(
+            &root,
+            &["pyproject.toml", "pkg/__pycache__/y.pyc", "other/x"],
+        );
+        let check = |part: PathBuf| pycache_reason(&root, &[part]);
+        assert!(check(root.join("pkg/__pycache__")).is_none());
+        let dotdot = root.join("pkg/../pkg/__pycache__");
+        assert!(check(dotdot).unwrap().contains("not a plain"));
+        // A project that is itself called `__pycache__` is not its own part.
+        let odd = root.join("__pycache__");
+        layout(&root, &["__pycache__/z.pyc"]);
+        assert!(pycache_reason(&odd, std::slice::from_ref(&odd)).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn delete_removes_only_pycache_parts() {
         let root = tmp("pycachedel");
         layout(
@@ -2371,7 +2470,7 @@ mod tests {
         let found = scan_all(std::slice::from_ref(&root), &all(), false);
         let row = pycache_row(&found, &root).unwrap();
         assert_eq!(row.parts.len(), 2);
-        assert!(delete(&row).is_ok());
+        assert!(delete(&row).errors.is_empty());
         for gone in ["pkg/a/__pycache__", "tests/__pycache__"] {
             assert!(!root.join(gone).exists(), "{gone}");
         }
@@ -2394,7 +2493,7 @@ mod tests {
         let found = scan_all(std::slice::from_ref(&root), &all(), false);
         let row = pycache_row(&found, &root).unwrap();
         layout(&root, &["tests/__pycache__/added.py"]);
-        assert!(delete(&row).is_err());
+        assert!(!delete(&row).errors.is_empty());
         assert!(root.join("pkg/a/__pycache__/x.pyc").is_file());
         assert!(root.join("tests/__pycache__/z.pyc").is_file());
         fs::remove_dir_all(root).unwrap();

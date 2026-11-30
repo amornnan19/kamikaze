@@ -732,7 +732,7 @@ fn workspace_patches(text: &str) -> Vec<Result<String, ()>> {
 /// caller. `Err` when the file cannot be understood or an entry is not a
 /// string.
 fn manifest_patches(text: &str) -> Vec<Result<String, ()>> {
-    let Some(doc) = lockfile::parse_json(text) else {
+    let Some(doc) = lockfile::parse_manifest(text) else {
         return vec![Err(())];
     };
     let Some(patched) = doc.get("pnpm").and_then(|p| p.get("patchedDependencies")) else {
@@ -3764,6 +3764,18 @@ mod tests {
         marker_at(&web, ".modules.yaml", old, 120);
         marker_at(&rootdir, ".modules.yaml", old, 120);
         assert!(node_why(&web).unwrap().contains("workspace root"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_with_a_byte_order_mark_still_names_its_patches() {
+        let root = tmp("bompatch");
+        let json = "\u{feff}{\"name\":\"app\",\"version\":\"1.0.0\",\"dependencies\":{\"left-pad\":\"^1.3.0\"},\"pnpm\":{\"patchedDependencies\":{\"left-pad@1.3.0\":\"custom/x.patch\"}}}";
+        let t = fresh_project(&root, "pnpm-lock.yaml", PNPM_LOCK, json);
+        input_at(&root, "custom/x.patch", "x", t, false);
+        assert!(node_why(&root).is_none());
+        input_at(&root, "custom/x.patch", "x", t, true);
+        assert!(node_why(&root).unwrap().contains("older than x.patch"));
         fs::remove_dir_all(root).unwrap();
     }
 

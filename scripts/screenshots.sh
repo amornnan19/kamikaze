@@ -15,7 +15,7 @@ WORK=$(mktemp -d)
 BIN="$ROOT/target/release/kamikaze"
 CHROME=${CHROME:-chrome-headless}
 COLS=120
-ROWS=22
+ROWS=27
 
 cargo build --release --manifest-path "$ROOT/Cargo.toml" -q
 
@@ -102,6 +102,13 @@ echo "platform :ios" > ios-client/Podfile
 touch ios-client/Podfile.lock
 blob ios-client/Pods/Alamofire/lib.bin 35000000
 age 202610250000 ios-client/Pods ios-client/Pods/Alamofire
+
+mkdir -p orders-api
+echo '<Project/>' > orders-api/OrdersApi.csproj
+echo '{}' > orders-api/packages.lock.json
+blob orders-api/obj/project.assets.bin 20000000
+blob orders-api/bin/Debug/OrdersApi.bin 15000000
+age 202610280000 orders-api/obj orders-api/bin orders-api/bin/Debug
 
 # Drive the TUI. An explicit PATH skips the first-run folder screen.
 tmux kill-session -t kamikaze-shot 2>/dev/null || true

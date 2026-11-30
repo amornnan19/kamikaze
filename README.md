@@ -16,6 +16,7 @@ careful about what it lets you delete.
 | Laravel | `vendor/`, `node_modules/`, `storage/framework/views` |
 | Python | `.venv/`, `venv/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`, `.nox/` |
 | Go | `vendor/` |
+| Flutter | `build/`, `.dart_tool/` (`ios/Pods` and Android build dirs show under Apple and JVM) |
 
 ## Safe by default
 
@@ -87,7 +88,7 @@ kamikaze --list --global      # text report, including ~/.cargo, ~/.npm and comp
 
 Pick a category first, **All** is the default:
 
-![Category picker with All, Rust, Node.js, Next.js, NestJS, Laravel, Python and Go](assets/picker.png)
+![Category picker with All, Rust, Node.js, Next.js, NestJS, Laravel, Python, Go and Flutter](assets/picker.png)
 
 | Key | Action |
 |---|---|

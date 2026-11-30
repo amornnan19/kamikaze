@@ -85,6 +85,13 @@ echo '# github.com/x/y v1.0.0' > gateway/vendor/modules.txt
 blob gateway/vendor/github.com/deps.bin 30000000
 age 202610200000 gateway/vendor gateway/vendor/github.com
 
+mkdir -p pocket-app
+echo 'name: pocket_app' > pocket-app/pubspec.yaml
+touch pocket-app/pubspec.lock
+blob pocket-app/build/app/outputs.bin 80000000
+blob pocket-app/.dart_tool/package_config.bin 3000000
+age 202611010000 pocket-app/build pocket-app/build/app pocket-app/.dart_tool
+
 # Drive the TUI. An explicit PATH skips the first-run folder screen.
 tmux kill-session -t kamikaze-shot 2>/dev/null || true
 tmux new-session -d -s kamikaze-shot -x $COLS -y $ROWS "$BIN $DEMO"

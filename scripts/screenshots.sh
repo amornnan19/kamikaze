@@ -78,6 +78,13 @@ echo 'home = /usr/bin' > notebook/.venv/pyvenv.cfg
 blob notebook/.venv/lib/site-packages.bin 45000000
 age 202610010000 notebook/.venv notebook/.venv/lib
 
+mkdir -p gateway/vendor/github.com
+echo 'module gateway' > gateway/go.mod
+touch gateway/go.sum
+echo '# github.com/x/y v1.0.0' > gateway/vendor/modules.txt
+blob gateway/vendor/github.com/deps.bin 30000000
+age 202610200000 gateway/vendor gateway/vendor/github.com
+
 # Drive the TUI. An explicit PATH skips the first-run folder screen.
 tmux kill-session -t kamikaze-shot 2>/dev/null || true
 tmux new-session -d -s kamikaze-shot -x $COLS -y $ROWS "$BIN $DEMO"

@@ -249,6 +249,11 @@ fn js_php_category(dir: &Path) -> Option<Category> {
     Some(Category::Node)
 }
 
+/// Is `kind` one of the Python virtualenv dir names?
+fn is_venv_kind(kind: &str) -> bool {
+    matches!(kind, ".venv" | "venv")
+}
+
 /// Files that mark a Gradle build.
 const GRADLE_FILES: [&str; 4] = [
     "build.gradle",
@@ -274,13 +279,13 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
             ("storage/framework/views", "views cache"),
         ],
         Category::Python => &[
-            (".venv", "venv"),
+            (".venv", ".venv"),
             ("venv", "venv"),
-            (".pytest_cache", "py cache"),
-            (".mypy_cache", "py cache"),
-            (".ruff_cache", "py cache"),
-            (".tox", "py cache"),
-            (".nox", "py cache"),
+            (".pytest_cache", ".pytest_cache"),
+            (".mypy_cache", ".mypy_cache"),
+            (".ruff_cache", ".ruff_cache"),
+            (".tox", ".tox"),
+            (".nox", ".nox"),
         ],
         Category::Go => &[("vendor", "go vendor")],
         Category::Flutter => &[("build", "build"), (".dart_tool", ".dart_tool")],
@@ -300,7 +305,7 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
 /// next to a Gradle build file.
 fn artifact_present(cat: Category, kind: &str, project: &Path, path: &Path) -> bool {
     match (cat, kind) {
-        (Category::Python, "venv") => path.join("pyvenv.cfg").is_file(),
+        (Category::Python, k) if is_venv_kind(k) => path.join("pyvenv.cfg").is_file(),
         (Category::Go, "go vendor") => path.join("modules.txt").is_file(),
         (Category::Jvm, "build" | ".gradle") => has_gradle_file(project),
         (Category::Jvm, "maven target") => project.join("pom.xml").is_file(),
@@ -482,7 +487,7 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
                 Some(lock) => stale_reason(&project.join("composer.json"), &lock),
             }
         }
-        (Category::Python, "venv") => python_lock_reason(project),
+        (Category::Python, k) if is_venv_kind(k) => python_lock_reason(project),
         (Category::Flutter, "build" | ".dart_tool") => lock_reason(
             project,
             "pubspec.yaml",
@@ -1395,7 +1400,7 @@ mod tests {
         let root = tmp("pylock");
         let why = |name: &str| {
             let proj = root.join(name);
-            safety(Category::Python, "venv", &proj, &proj.join(".venv"))
+            safety(Category::Python, ".venv", &proj, &proj.join(".venv"))
         };
         let setup = |name: &str, files: &[&str]| {
             layout(&root.join(name), files);

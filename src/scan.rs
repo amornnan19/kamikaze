@@ -103,12 +103,19 @@ pub fn dir_size(root: &Path, seen: &mut Seen) -> u64 {
     total
 }
 
-/// Is `dir` a Cargo target directory?
+/// First line of any `CACHEDIR.TAG` (see https://bford.info/cachedir/). It is
+/// generic, not cargo specific, so it only counts together with
+/// `.rustc_info.json`, which only cargo writes.
+const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Is `dir` a Cargo target directory? A dir named `target` next to a
+/// `Cargo.toml` with a `debug/` or `release/` build counts. A dir with any
+/// other name (a custom or shared target-dir) must carry both markers cargo
+/// writes: `.rustc_info.json` and a `CACHEDIR.TAG` with the cache signature.
 pub fn is_cargo_target(dir: &Path) -> bool {
-    if dir.join(".rustc_info.json").is_file() {
-        return true;
-    }
-    if fs::read_to_string(dir.join("CACHEDIR.TAG")).is_ok_and(|t| t.contains("cargo")) {
+    let tagged = fs::read_to_string(dir.join("CACHEDIR.TAG"))
+        .is_ok_and(|t| t.starts_with(CACHEDIR_SIGNATURE));
+    if tagged && dir.join(".rustc_info.json").is_file() {
         return true;
     }
     dir.file_name().is_some_and(|n| n == "target")
@@ -503,6 +510,17 @@ mod tests {
         assert!(ok, "git init {dir:?}");
     }
 
+    /// Write the `CACHEDIR.TAG` cargo puts in a target dir.
+    fn cargo_tag(dir: &Path) {
+        fs::write(
+            dir.join("CACHEDIR.TAG"),
+            format!(
+                "{CACHEDIR_SIGNATURE}\n# This file is a cache directory tag created by cargo.\n"
+            ),
+        )
+        .unwrap();
+    }
+
     fn all() -> HashSet<Category> {
         Category::ALL.into_iter().collect()
     }
@@ -527,6 +545,7 @@ mod tests {
         fs::write(root.join("a/target/debug/x"), vec![0u8; 8192]).unwrap();
         fs::create_dir_all(root.join("b/target")).unwrap();
         fs::write(root.join("b/target/.rustc_info.json"), "{}").unwrap();
+        cargo_tag(&root.join("b/target"));
         fs::create_dir_all(root.join("c/target/debug")).unwrap();
 
         let found = scan_all(std::slice::from_ref(&root), &all(), false);
@@ -717,6 +736,39 @@ mod tests {
         std::os::unix::fs::symlink(root.join("gone/proj.git"), proj.join(".git")).unwrap();
         let why = safety(Category::Rust, "target", &proj, &proj.join("target"));
         assert!(why.unwrap().contains("git could not read"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_cargo_marker_is_not_a_target() {
+        let root = tmp("marker");
+        let wr = |p: &str, s: &str| fs::write(root.join(p), s).unwrap();
+        let mk = |p: &str| fs::create_dir_all(root.join(p)).unwrap();
+        mk("proj/notes");
+        wr("proj/Cargo.toml", "");
+        wr("proj/notes/todo.md", "");
+        wr("proj/notes/.rustc_info.json", "{}");
+        mk("proj/docs");
+        wr("proj/docs/a.md", "");
+        wr("proj/docs/.rustc_info.json", "{}");
+        wr(
+            "proj/docs/CACHEDIR.TAG",
+            "this mentions cargo but has no signature",
+        );
+        // A valid tag alone is not enough: pytest, mypy and ruff write it too.
+        mk("proj/cache");
+        wr("proj/cache/data.json", "");
+        cargo_tag(&root.join("proj/cache"));
+        mk("proj/build/debug");
+        wr("proj/build/.rustc_info.json", "{}");
+        cargo_tag(&root.join("proj/build"));
+
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(rel(&found, &root), [("proj/build".into(), "Rust")]);
+        assert!(!is_cargo_target(&root.join("proj/notes")));
+        assert!(!is_cargo_target(&root.join("proj/docs")));
+        assert!(!is_cargo_target(&root.join("proj/cache")));
+        assert!(is_cargo_target(&root.join("proj/build")));
         fs::remove_dir_all(root).unwrap();
     }
 

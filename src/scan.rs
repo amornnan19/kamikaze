@@ -22,10 +22,11 @@ pub enum Category {
     Python,
     Go,
     Flutter,
+    Jvm,
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [
+    pub const ALL: [Category; 9] = [
         Category::Rust,
         Category::Node,
         Category::Next,
@@ -34,6 +35,7 @@ impl Category {
         Category::Python,
         Category::Go,
         Category::Flutter,
+        Category::Jvm,
     ];
 
     pub fn label(self) -> &'static str {
@@ -46,6 +48,7 @@ impl Category {
             Category::Python => "Python",
             Category::Go => "Go",
             Category::Flutter => "Flutter",
+            Category::Jvm => "JVM",
         }
     }
 
@@ -60,6 +63,7 @@ impl Category {
             Category::Python => ".venv/, venv/, tool caches",
             Category::Go => "vendor/",
             Category::Flutter => "build/, .dart_tool/",
+            Category::Jvm => "build/, .gradle/, target/ (Maven)",
         }
     }
 
@@ -73,6 +77,7 @@ impl Category {
             "python" | "py" => Some(Category::Python),
             "go" | "golang" => Some(Category::Go),
             "flutter" | "dart" => Some(Category::Flutter),
+            "jvm" | "java" | "kotlin" | "gradle" | "maven" => Some(Category::Jvm),
             _ => None,
         }
     }
@@ -185,6 +190,9 @@ pub fn project_categories(dir: &Path) -> Vec<Category> {
     if has(&["pubspec.yaml"]) {
         cats.push(Category::Flutter);
     }
+    if has(&GRADLE_FILES) || has(&["pom.xml"]) {
+        cats.push(Category::Jvm);
+    }
     cats
 }
 
@@ -204,6 +212,18 @@ fn js_php_category(dir: &Path) -> Option<Category> {
         return Some(Category::Nest);
     }
     Some(Category::Node)
+}
+
+/// Files that mark a Gradle build.
+const GRADLE_FILES: [&str; 4] = [
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+];
+
+fn has_gradle_file(project: &Path) -> bool {
+    GRADLE_FILES.iter().any(|f| project.join(f).is_file())
 }
 
 /// Artifact dirs (relative path, label) a project of `cat` may have.
@@ -229,16 +249,24 @@ fn artifacts(cat: Category) -> &'static [(&'static str, &'static str)] {
         ],
         Category::Go => &[("vendor", "go vendor")],
         Category::Flutter => &[("build", "build"), (".dart_tool", ".dart_tool")],
+        Category::Jvm => &[
+            ("build", "build"),
+            (".gradle", ".gradle"),
+            ("target", "maven target"),
+        ],
     }
 }
 
 /// Does the artifact at `path` really exist as `kind` for this project? Some
-/// names are only artifacts with a marker inside: any `venv/` dir is not a
-/// virtualenv unless it holds a `pyvenv.cfg`.
-fn artifact_present(cat: Category, kind: &str, _project: &Path, path: &Path) -> bool {
+/// names are only artifacts with a marker: any `venv/` dir is not a
+/// virtualenv unless it holds a `pyvenv.cfg`, and `build/` is only Gradle's
+/// next to a Gradle build file.
+fn artifact_present(cat: Category, kind: &str, project: &Path, path: &Path) -> bool {
     match (cat, kind) {
         (Category::Python, "venv") => path.join("pyvenv.cfg").is_file(),
         (Category::Go, "go vendor") => path.join("modules.txt").is_file(),
+        (Category::Jvm, "build" | ".gradle") => has_gradle_file(project),
+        (Category::Jvm, "maven target") => project.join("pom.xml").is_file(),
         _ => true,
     }
 }
@@ -422,6 +450,12 @@ pub fn safety(cat: Category, kind: &str, project: &Path, path: &Path) -> Option<
             "pubspec.lock",
             "no pubspec.lock, pub get may change versions",
         ),
+        (Category::Jvm, "build" | ".gradle") if !has_gradle_file(project) => {
+            Some("no Gradle build file next to it".to_string())
+        }
+        (Category::Jvm, "maven target") if !project.join("pom.xml").is_file() => {
+            Some("no pom.xml next to it".to_string())
+        }
         (Category::Go, "go vendor") => lock_reason(
             project,
             "go.mod",
@@ -686,6 +720,8 @@ pub fn global_caches(want: &HashSet<Category>, out: &mut Vec<Found>, seen: &mut 
         (Category::Laravel, "composer", h.join(".composer/cache")),
         (Category::Go, "go build", go_cache),
         (Category::Go, "go mod", go_mod),
+        (Category::Jvm, "gradle", h.join(".gradle/caches")),
+        (Category::Jvm, "maven", h.join(".m2/repository")),
     ];
     for (category, kind, p) in candidates {
         if want.contains(&category) && p.is_dir() {
@@ -1364,6 +1400,73 @@ mod tests {
                 .unwrap()
                 .contains("pubspec.lock older than pubspec.yaml")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finds_gradle_and_maven_outputs() {
+        let root = tmp("jvm");
+        layout(
+            &root,
+            &[
+                "g/build.gradle.kts",
+                "g/build/classes/A.class",
+                "g/.gradle/x",
+                "m/pom.xml",
+                "m/target/classes/A.class",
+                // `build/` next to only a pom.xml is not Gradle's.
+                "m/build/notes",
+                // A pom.xml and a Cargo.toml: cargo claims `target`.
+                "both/pom.xml",
+                "both/Cargo.toml",
+                "both/target/debug/x",
+            ],
+        );
+        let found = scan_all(std::slice::from_ref(&root), &all(), false);
+        assert_eq!(
+            rel(&found, &root),
+            [
+                ("both/target".into(), "Rust"),
+                ("g/.gradle".into(), "JVM"),
+                ("g/build".into(), "JVM"),
+                ("m/target".into(), "JVM"),
+            ]
+        );
+        assert_eq!(find(&found, "m/target").kind, "maven target");
+        assert_eq!(find(&found, "both/target").kind, "target");
+        assert!(found.iter().all(still_deletable));
+        // Only the JVM category asked for: cargo's target is not ours.
+        let jvm: HashSet<_> = [Category::Jvm].into_iter().collect();
+        let found = scan_all(std::slice::from_ref(&root), &jvm, false);
+        assert_eq!(found.len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn jvm_dirs_need_their_build_file() {
+        let root = tmp("jvmlock");
+        layout(&root, &["a/build/x", "a/.gradle/x", "a/target/x"]);
+        let a = root.join("a");
+        let why = |kind: &str, rel: &str| safety(Category::Jvm, kind, &a, &a.join(rel));
+        assert!(
+            why("build", "build")
+                .unwrap()
+                .contains("no Gradle build file")
+        );
+        assert!(
+            why(".gradle", ".gradle")
+                .unwrap()
+                .contains("no Gradle build file")
+        );
+        assert!(
+            why("maven target", "target")
+                .unwrap()
+                .contains("no pom.xml")
+        );
+        layout(&root, &["a/settings.gradle", "a/pom.xml"]);
+        assert!(why("build", "build").is_none());
+        assert!(why(".gradle", ".gradle").is_none());
+        assert!(why("maven target", "target").is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -148,6 +148,7 @@ instead, so they count in full.
 make run      # build and open the TUI
 make test
 make lint     # clippy and rustfmt
+python3 -m http.server -d site 8080   # preview the landing page
 ```
 
 ## License

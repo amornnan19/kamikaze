@@ -18,6 +18,7 @@ next build or install.** Anything else is shown as `(locked)`.
 | `src/update.rs` | `--update`, `--version` (commit embedded by `build.rs`) |
 | `src/main.rs` | CLI flags, `--help` text, `--list` report |
 | `scripts/screenshots.sh` | regenerates the README images (`make screenshots`) |
+| `site/` | landing page (static HTML/CSS/JS, nginx image for Coolify) |
 
 ## Safety rules (never weaken)
 
@@ -45,6 +46,7 @@ next build or install.** Anything else is shown as `(locked)`.
 | Anything visible in the TUI (layout, colours, text, columns) | `make screenshots` and commit both `assets/*.png` |
 | Default folder / config behaviour | `src/config.rs` tests; README "Use" section; `--help` "Where to scan" |
 | Install or update flow | README "Install" section; `src/update.rs` |
+| New or changed category, safety rule, key or CLI flag | the matching text in `site/index.html` |
 | Rename | `Cargo.toml`, `Makefile`, `update::REPO`, TUI title, README, this file |
 
 The README images must always show the current UI. If a screenshot would look
